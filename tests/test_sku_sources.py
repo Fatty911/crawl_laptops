@@ -20,6 +20,9 @@ def test_core_controls_are_not_duplicate_filter_inputs():
     assert not page.select(".core-filters [data-filter]")
     assert len(page.select("#reset-filters")) == len(page.select("#clear-filters")) == 1
     assert page.select_one("#forced-filters")
+    source_line = "聚合 ZOL 热度榜、京东销量榜与 PConline 热门榜"
+    assert page.get_text().count(source_line) == 1
+    assert source_line in page.footer.get_text()
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
