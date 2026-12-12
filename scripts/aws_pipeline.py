@@ -77,7 +77,7 @@ def cnb(endpoint, *, body=None, params=None):
 def processing(state, save):
     """Persist intent before POST. Reconcile ambiguous responses without another POST."""
     origin = state["origin"]
-    commit = origin["producer"]
+    commit = state.get("consumer", origin["producer"])
     runs = state.setdefault("runs", [])
     if not runs or runs[-1].get("failed"):
         if len(runs) > RETRIES:
@@ -90,7 +90,7 @@ def processing(state, save):
         response = cnb("build/start", body={
             "branch": "main", "sha": commit, "event": "api_trigger", "title": title,
             "sync": "false", "env": {"AWS_RAW_ID": str(state["draft"]), "AWS_RAW_SHA256": origin["sha256"],
-                                      "AWS_RAW_PERIOD": origin["period"], "AWS_PRODUCER_SHA": commit}})
+                                      "AWS_RAW_PERIOD": origin["period"], "AWS_PRODUCER_SHA": origin["producer"]}})
         if response.get("success") is True and response.get("sn"):
             runs[-1]["sn"] = response["sn"]
             save()
@@ -203,8 +203,13 @@ def tick(directory, now, commit):
         token = subprocess.check_output(["gh", "auth", "token", "--hostname", "github.com"],
                                         text=True, timeout=15).strip()
         api = GitHub(REPO, token)
-        if api.request("GET", "/commits/main")["sha"] != commit:
+        github = api.request("GET", "/commits/main")
+        mirror = cnb("git/branches/main")["commit"]
+        if github["sha"] != commit:
             raise ValueError("producer not at GitHub main")
+        if mirror["commit"]["tree"]["sha"] != github["commit"]["tree"]["sha"]:
+            raise ValueError("CNB and GitHub must have identical Git trees")
+        state["consumer"] = mirror["sha"]
         state["draft"] = upload(api, path, origin)
         save()
     for _ in range(90):

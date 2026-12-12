@@ -85,14 +85,16 @@ def test_incremental_refresh():
 
 
 def test_dispatch_intent_survives_lost_response(monkeypatch):
-    state = {"origin": batch.lineage(snapshot(), "b" * 64), "draft": 12}
+    state = {"origin": batch.lineage(snapshot(), "b" * 64), "draft": 12, "consumer": "c" * 40}
     calls = []
 
     def request(path, **kwargs):
         calls.append(path)
         if path == "git/branches/main":
-            return {"commit": {"sha": COMMIT}}
+            return {"commit": {"sha": state["consumer"]}}
         if path == "build/start":
+            assert kwargs["body"]["sha"] == state["consumer"]
+            assert kwargs["body"]["env"]["AWS_PRODUCER_SHA"] == COMMIT
             raise TimeoutError()
         if path == "build/logs":
             return {"data": []}
@@ -130,11 +132,12 @@ def test_accepted_only_after_readback(monkeypatch, tmp_path):
             pass
 
         def request(self, *args):
-            return {"sha": COMMIT}
+            return {"sha": COMMIT, "commit": {"tree": {"sha": "b" * 40}}}
 
     monkeypatch.setattr(pipeline, "collect", produce)
     monkeypatch.setattr(pipeline.subprocess, "check_output", lambda *a, **k: "placeholder")
     monkeypatch.setattr(pipeline, "GitHub", Api)
+    monkeypatch.setattr(pipeline, "cnb", lambda *a: {"commit": Api().request()})
     monkeypatch.setattr(pipeline, "upload", lambda *a: 3)
     monkeypatch.setattr(pipeline, "processing", lambda *a: "verify")
     monkeypatch.setattr(pipeline, "readback", lambda *a: pytest.fail("stale"))

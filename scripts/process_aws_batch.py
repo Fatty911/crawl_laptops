@@ -39,8 +39,11 @@ def receive(api, directory):
     cycle, producer = os.environ["AWS_RAW_PERIOD"], os.environ["AWS_PRODUCER_SHA"]
     if not re.fullmatch("[1-9][0-9]{0,19}", release_id) or not re.fullmatch("[0-9a-f]{64}", sha):
         raise ValueError("invalid batch reference")
-    if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != producer:
-        raise ValueError("consumer and producer revisions differ")
+    if not re.fullmatch("[0-9a-f]{40}", producer):
+        raise ValueError("invalid producer commit")
+    local_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+    if api.request("GET", "/commits/" + producer)["commit"]["tree"]["sha"] != local_tree:
+        raise ValueError("consumer and producer Git trees differ")
     release = api.request("GET", "/releases/" + release_id)
     if (release["id"] != int(release_id) or release.get("draft") is not True
             or release["tag_name"] != tag(cycle, sha) or release["target_commitish"] != producer

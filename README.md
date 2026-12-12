@@ -33,7 +33,7 @@ notebook/barebone 类，且标题或参数还要证明是笔记本、游戏本�
 
 ### 运行维护
 
-- AWS 使用仓库 `deploy/` 中的两个 systemd 单元。将已审查提交的 `scripts/`、`config/`、`crawl_state/zol/items.jsonl` 部署到 `/opt/crawl-laptops`，将完整提交号写到同目录的 `REVISION`。GitHub 与 CNB 的 main 需一致。运行机需 Python、requirements.txt 中的库、gh 和独立的采集 Mihomo 服务。
+- AWS 使用仓库 `deploy/` 中的两个 systemd 单元。将已审查提交的 `scripts/`、`config/`、`crawl_state/zol/items.jsonl` 部署到 `/opt/crawl-laptops`，将 GitHub 完整提交号写到同目录的 `REVISION`。GitHub 与 CNB 的 main 必须有相同的 Git 树，分别固定生产与处理提交。运行机需 Python、requirements.txt 中的库、gh 和独立的采集 Mihomo 服务。
 - 仅调度进程使用主机的 gh 配置和 `/etc/crawl-laptops/dispatch.env` 中的 CNB_BUILD_TOKEN。该文件权限 0600。CNB 继续从现有私有环境读取发布凭据。禁止把凭据写进命令行、源码、日志或批次。
 - 使用 `systemctl status crawl-laptops.timer`、`journalctl -u crawl-laptops.service` 和 `/var/lib/crawl-laptops/state.json` 核对阶段。按周期保存原始快照和回执。处理失败先核对已登记构建与三站清单，保留原始批次和上期缓存。
 - 旧版 GitHub 抓取、自动修复工作流维持禁用。代码推送由 CNB 运行测试，GitHub 校验 Markdown 隐私。
