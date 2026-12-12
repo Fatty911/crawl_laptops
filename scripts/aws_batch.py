@@ -15,13 +15,15 @@ MAX_BYTES = 12 * 1024 * 1024
 ASSET = "rankings.json"
 SITES = ("nbs.jiucai.eu.org", "nbs2.jiucai.eu.org", "nbs3.jiucai.eu.org")
 BEIJING = timezone(timedelta(hours=8))
+GAP_START = (8, 25)
+INCREMENT_START = (10, 30)
 GAP_DAYS = ("20261213", "20261214", "20261215", "20261217", "20261218", "20261219", "20261220")
 ENCODING = dict(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def period(now):
     """Most recent scheduled start, including catch-up after downtime."""
-    day = now.astimezone(BEIJING) - timedelta(hours=10, minutes=30)
+    day = now.astimezone(BEIJING) - timedelta(hours=INCREMENT_START[0], minutes=INCREMENT_START[1])
     return day.replace(day=16 if day.day >= 16 else 1).strftime("%Y%m%d")
 
 
@@ -78,7 +80,7 @@ def check_batch(data, expected, cycle, commit):
     if batch.get("kind") == "gap":
         local = started.astimezone(BEIJING)
         if (cycle not in GAP_DAYS or cycle != local.strftime("%Y%m%d")
-                or not (10, 30) <= (local.hour, local.minute) < (15, 31)
+                or not GAP_START <= (local.hour, local.minute) < (15, 31)
                 or not re.fullmatch("[a-f0-9]{64}", batch.get("baseline_sha256", ""))):
             raise ValueError("invalid daily gap window or baseline")
     elif batch.get("kind", "increment") != "increment" or period(started) != cycle:

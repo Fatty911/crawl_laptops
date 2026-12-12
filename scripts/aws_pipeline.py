@@ -13,7 +13,7 @@ import time
 
 import requests
 
-from scripts.aws_batch import (ASSET, BEIJING, GAP_DAYS, HOSTS, REPO, SITES, atomic, check_batch, digest,
+from scripts.aws_batch import (ASSET, BEIJING, GAP_DAYS, GAP_START, INCREMENT_START, HOSTS, REPO, SITES, atomic, check_batch, digest,
                                check_rows, lineage, period, tag)
 from scripts import processor_routes as routes
 from scripts.relay_candidate import deliver
@@ -257,7 +257,7 @@ def hosted_delivery(folder, state, save):
 
 def tick(directory, now, commit, *, gap=False):
     local = now.astimezone(BEIJING)
-    if not (10, 30) <= (local.hour, local.minute) < (17, 0):
+    if not (GAP_START if gap else INCREMENT_START) <= (local.hour, local.minute) < (17, 0):
         return "outside Beijing daytime"
     ledger = directory / "state.json"
     state = json.loads(ledger.read_bytes()) if ledger.exists() else {}
@@ -400,24 +400,33 @@ def scheduled_tick(directory, now, commit):
     before = json.loads(ledger.read_bytes()) if ledger.exists() else {}
     local = now.astimezone(BEIJING)
     today = local.strftime("%Y%m%d")
-    if (10, 30) <= (local.hour, local.minute) < (17, 0):
-        for date in GAP_DAYS:
-            folder = directory / "gaps" / date
-            path = folder / "state.json"
-            if date >= today or not path.exists():
-                continue
-            prior = json.loads(path.read_bytes())
-            if prior.get("handoff") and not prior.get("phase") and (folder / ASSET).is_file():
-                return tick(folder, now, commit, gap=True)
+    clock = local.hour, local.minute
+    if not GAP_START <= clock < (17, 0):
+        return "outside Beijing daytime"
+    early = clock < INCREMENT_START
+    if early and today not in GAP_DAYS:
+        return "outside Beijing daytime"
+    if early and (before.get("phase") != "accepted" or before.get("period") != period(now)):
+        return "waiting for increment"
+    for date in GAP_DAYS:
+        folder = directory / "gaps" / date
+        path = folder / "state.json"
+        if date >= today or not path.exists():
+            continue
+        prior = json.loads(path.read_bytes())
+        if prior.get("handoff") and not prior.get("phase") and (folder / ASSET).is_file():
+            if early:
+                return "waiting for prior handoff"
+            return tick(folder, now, commit, gap=True)
+    if not early:
         recover_mirrors(directory, before, now)
-    result = tick(directory, now, commit)
-    day = now.astimezone(BEIJING).strftime("%Y%m%d")
-    if result != "accepted" or day not in GAP_DAYS:
-        return result
-    # Never start another job in the same invocation that finished an increment.
-    if before.get("phase") != "accepted" or before.get("period") != period(now):
-        return result
-    folder = directory / "gaps" / day
+        result = tick(directory, now, commit)
+        if result != "accepted" or today not in GAP_DAYS:
+            return result
+        # Never start another job in the invocation that finished an increment.
+        if before.get("phase") != "accepted" or before.get("period") != period(now):
+            return result
+    folder = directory / "gaps" / today
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return tick(folder, now, commit, gap=True)
 

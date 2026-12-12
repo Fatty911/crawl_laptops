@@ -6,18 +6,20 @@ import errno
 import json
 import os
 from pathlib import Path
+import random
 import re
 import socket
 import stat
 import subprocess
 import sys
+from threading import Lock
 import time
 
 import requests
 import yaml
 
 from scripts import crawl_jd as jd, crawl_pconline as pc, crawl_zol as zol
-from scripts.aws_batch import BACKFILL, BEIJING, GAP_DAYS, HOSTS, MAX_ROWS, MIN_ROWS, atomic, check_rows, valid_link
+from scripts.aws_batch import BACKFILL, BEIJING, GAP_DAYS, GAP_START, HOSTS, MAX_ROWS, MIN_ROWS, atomic, check_rows, valid_link
 from scripts.aws_mihomo import CONTROLLER, MIXED_PORT, POOL, PROVIDER, UNIT, TYPES, config
 from scripts.crawler_utils import get_html, make_session
 from scripts.merge_data import (build_identity_key, canonical_cpu_identity, canonical_model_family,
@@ -154,7 +156,28 @@ def discovery(cards, path=Path("crawl_state/zol/items.jsonl")):
     return targets[:BACKFILL]
 
 
-def parallel_details(source, cards, previous, deadline, *, gap=False):
+class DetailPacer:
+    """Space starts across all sources, leaving requests themselves concurrent."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.next_start = 0.0
+
+    def wait(self, deadline):
+        with self.lock:
+            now = time.monotonic()
+            if max(now, self.next_start) >= deadline:
+                return False
+            if self.next_start > now:
+                time.sleep(self.next_start - now)
+                now = time.monotonic()
+                if now >= deadline:
+                    return False
+            self.next_start = now + random.uniform(1.5, 3.5)
+            return True
+
+
+def parallel_details(source, cards, previous, deadline, *, gap=False, pacer=None):
     # Bound parallelism and keep one independent HTTP session per worker.
     targets = list(cards.values())
     module, _, referer = SOURCES[source]
@@ -169,11 +192,12 @@ def parallel_details(source, cards, previous, deadline, *, gap=False):
                     break
                 if index % 10 == 0:
                     print(source, index, "/", len(chunk), "healthy", check_live(), flush=True)
-                now = datetime.now(timezone.utc)
-                row = reuse(card, previous.get(card["source_product_id"]), now)
+                row = reuse(card, previous.get(card["source_product_id"]), datetime.now(timezone.utc))
                 if row is None:
-                    row = module.enrich_item(session, card, 0.5)
-                    row["fetched_at"] = now.isoformat()
+                    if pacer and not pacer.wait(deadline):
+                        break
+                    row = module.enrich_item(session, card, 0 if pacer else 0.5)
+                    row["fetched_at"] = datetime.now(timezone.utc).isoformat()
                 if "discovery_rank" in card:
                     # Archived hints must resolve to their actual current parameter page.
                     key = card["source_product_id"]
@@ -272,7 +296,7 @@ def gap_pages(source, day):
     return [1, *range(start, start + width)]
 
 
-def collect(source, old, deadline, peers=None, gap_day=None):
+def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
     module, pages, referer = SOURCES[source]
     previous = {row["source_product_id"]: row for row in old}
     cards = {}
@@ -312,7 +336,7 @@ def collect(source, old, deadline, peers=None, gap_day=None):
             previous = {}
             print(source, "gap detail targets", len(cards), flush=True)
         if module != jd:
-            details = parallel_details(source, cards, previous, deadline, gap=bool(gap_day))
+            details = parallel_details(source, cards, previous, deadline, gap=bool(gap_day), pacer=pacer)
             return details + observed
         records, hits, jd_misses = [], 0, 0
         for key, card in cards.items():
@@ -326,12 +350,14 @@ def collect(source, old, deadline, peers=None, gap_day=None):
                 if jd_misses >= 3:
                     row = {**card, **jd.title_spec_fields(card["title"]), "crawl_warning": "ranking_only"}
                 else:
-                    row = module.enrich_item(session, card, 0.45)
+                    if pacer and not pacer.wait(deadline):
+                        break
+                    row = module.enrich_item(session, card, 0 if pacer else 0.45)
                     warning = row.get("crawl_warning")
                     jd_misses = jd_misses + 1 if warning else 0
                     if warning == "detail_risk_verification":
                         jd_misses = 3
-                row["fetched_at"] = now.isoformat()
+                row["fetched_at"] = datetime.now(timezone.utc).isoformat()
                 if row.get("spec_url") and not valid_link(source, row["spec_url"]):
                     row.pop("spec_url")
             else:
@@ -355,9 +381,10 @@ def worker(directory, cache, gap_day=None):
     if gap_day:
         now = datetime.now(BEIJING)
         if (gap_day not in GAP_DAYS or gap_day != now.strftime("%Y%m%d")
-                or not (10, 30) <= (now.hour, now.minute) < (16, 0) or not old.get("published")):
+                or not GAP_START <= (now.hour, now.minute) < (16, 0) or not old.get("published")):
             raise ValueError("invalid gap worker window or target snapshot")
     deadline = time.monotonic() + 3000
+    pacer = DetailPacer() if gap_day else None
 
     def run(source):
         target = directory / (source + ".json")
@@ -365,7 +392,7 @@ def worker(directory, cache, gap_day=None):
             check_rows(source, json.loads(target.read_bytes()))
             return
         try:
-            records = collect(source, old.get(source, []), deadline, old, gap_day)
+            records = collect(source, old.get(source, []), deadline, old, gap_day, pacer)
             check_rows(source, records)
         except (ValueError, requests.RequestException) as exc:
             print(source, "incomplete", type(exc).__name__, flush=True)

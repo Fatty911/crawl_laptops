@@ -38,7 +38,9 @@ def primary(root):
 
 def test_short_lived_timer_and_page_rotation():
     timer = (Path(__file__).resolve().parents[1] / "deploy/crawl-laptops-gap.timer").read_text()
-    assert "2026-12-13..15,17..20 10:30:00 Asia/Shanghai" in timer
+    assert "2026-12-13..15,17..20 08:25:00 Asia/Shanghai" in timer
+    assert "RandomizedDelaySec=10min" in timer and "FixedRandomDelay=no" in timer
+    assert "AccuracySec=1s" in timer
     assert "Persistent=false" in timer and "Unit=crawl-laptops.service" in timer
     for source in batch.HOSTS:
         pages = [p for day in batch.GAP_DAYS for p in collect.gap_pages(source, day) if p != 1]
@@ -60,7 +62,8 @@ def test_schedule_skips_night_end_and_missing_increment(tmp_path, monkeypatch):
     assert not (tmp_path / "gaps/20261221").exists()
 
 
-def test_gap_separate_ledger_bound_to_actual_day_and_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize("clock", ["08:25", "08:30", "08:35", "10:30"])
+def test_gap_separate_ledger_bound_to_actual_day_and_source(tmp_path, monkeypatch, clock):
     primary(tmp_path)
     original = [(file, file.read_bytes()) for file in tmp_path.iterdir()]
     calls = []
@@ -78,7 +81,7 @@ def test_gap_separate_ledger_bound_to_actual_day_and_source(tmp_path, monkeypatc
     monkeypatch.setattr(pipeline, "upload", lambda *_: 5)
     monkeypatch.setattr(pipeline, "hosted_delivery", lambda *_: "verify")
     monkeypatch.setattr(pipeline, "readback", lambda *_: {"multi_after": 28})
-    assert pipeline.scheduled_tick(tmp_path, at(), SHA) == "retry"
+    assert pipeline.scheduled_tick(tmp_path, at(13, clock), SHA) == "retry"
     assert pipeline.scheduled_tick(tmp_path, at(13, "11:30"), SHA) == "accepted"
     assert pipeline.scheduled_tick(tmp_path, at(13, "12:30"), SHA) == "accepted"
     assert calls == [DAY, DAY]
@@ -88,11 +91,74 @@ def test_gap_separate_ledger_bound_to_actual_day_and_source(tmp_path, monkeypatc
     assert receipt["coverage"] == {"multi_after": 28}
     assert receipt["origin"]["kind"] == "gap"
     raw = json.loads((folder / batch.ASSET).read_bytes())
-    for bad in [dict(raw, started=at(13, "20:30").isoformat()), dict(raw, kind="increment"),
+    assert raw["started"] == at(13, clock).isoformat()
+    for bad in [dict(raw, started=at(13, "08:24").isoformat()),
+                dict(raw, started=at(13, "20:30").isoformat()), dict(raw, kind="increment"),
                 dict(raw, baseline_sha256=""), dict(raw, sources={"PConline": [listing()]})]:
         content = json.dumps(bad).encode()
         with pytest.raises(ValueError):
             batch.check_batch(content, batch.digest(content), DAY, SHA)
+
+
+def test_early_window_cannot_start_increment_or_overtake_pending_work(tmp_path):
+    assert pipeline.scheduled_tick(tmp_path, at(13, "08:24"), SHA) == "outside Beijing daytime"
+    assert pipeline.scheduled_tick(tmp_path, at(13, "08:30"), SHA) == "waiting for increment"
+    assert not list(tmp_path.iterdir())
+    primary(tmp_path)
+    for day in (12, 16, 21):
+        assert pipeline.scheduled_tick(tmp_path, at(day, "08:30"), SHA) == "outside Beijing daytime"
+    assert pipeline.scheduled_tick(tmp_path, at(17, "08:30"), SHA) == "waiting for increment"
+    assert pipeline.tick(tmp_path, at(13, "08:30"), SHA) == "outside Beijing daytime"
+    folder = tmp_path / "gaps" / DAY
+    folder.mkdir(parents=True)
+    batch.atomic(folder / "state.json", {"handoff": {"input": "pending"}})
+    batch.atomic(folder / batch.ASSET, {})
+    assert pipeline.scheduled_tick(tmp_path, at(14, "08:35"), SHA) == "waiting for prior handoff"
+    assert not (folder.parent / "20261214").exists()
+
+
+def test_pacing_samples_each_interval_and_stops_before_deadline(monkeypatch):
+    clock = [10.0]
+    intervals = iter([1.5, 3.5, 2.25])
+
+    def sample(lo, hi):
+        assert (lo, hi) == (1.5, 3.5)
+        return next(intervals)
+
+    monkeypatch.setattr(collect.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(collect.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(collect.random, "uniform", sample)
+    pacer = collect.DetailPacer()
+    assert pacer.wait(17) and clock[0] == 10
+    assert pacer.wait(17) and clock[0] == 11.5
+    clock[0] += 1
+    assert pacer.wait(17) and clock[0] == 15
+    assert not pacer.wait(17) and clock[0] == 15
+
+
+def test_early_worker_shares_one_pacer_across_sources(tmp_path, monkeypatch):
+    class Morning(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at(13, "08:25").astimezone(tz)
+
+    seen = {}
+    def capture(source, old, deadline, peers, day, pacer):
+        seen[source] = (day, pacer)
+        return [dict(listing(i), source=source, atomic_source_names=[source],
+                     source_url=f"https://{batch.HOSTS[source]}/{i}") for i in range(1, 51)]
+
+    monkeypatch.setattr(collect, "datetime", Morning)
+    monkeypatch.setattr(collect, "check_isolation", lambda: None)
+    monkeypatch.setattr(collect, "check_strategy", lambda: None)
+    monkeypatch.setattr(collect, "check_live", lambda: 2)
+    monkeypatch.setattr(collect, "collect", capture)
+    batch.atomic(tmp_path / "peer-targets.json", [published()])
+    collect.worker(tmp_path, tmp_path / "cache", DAY)
+    assert set(seen) == set(batch.HOSTS)
+    day, shared = seen["JD"]
+    assert day == DAY and isinstance(shared, collect.DetailPacer)
+    assert all(pacer is shared for _, pacer in seen.values())
 
 
 def test_specific_missing_variant_beats_unrelated_rank_head():
