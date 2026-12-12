@@ -57,28 +57,29 @@
           <section class="core-filters" aria-labelledby="core-title">
             <div class="core-heading">
               <h2 id="core-title">核心筛选条件</h2>
+              <button id="add-filter" type="button" aria-controls="attribute-filters">＋ 添加筛选字段</button>
               <button id="clear-filters" type="button">清空筛选</button>
               <button id="reset-filters" type="button">恢复默认</button>
             </div>
             <div class="core-fields">
               <label>品牌<select data-core="brand"></select></label>
-              <label>处理器<select data-core="cpuBrand"></select></label>
-              <label>显卡<select data-core="gpuType">
-                <option value="">全部</option>
-                <option value="hide">隐藏独显</option>
-                <option value="integrated">仅集显</option>
-                <option value="dedicated">仅独显</option>
-              </select></label>
-              <label>屏幕<select data-core="screen"></select></label>
+              <label>CPU 品牌<select data-core="cpuBrand"></select></label>
+              <label>CPU 系列<select data-core="cpuFamily"></select></label>
+              <label>CPU 型号<select data-core="cpuModel"></select></label>
+              <label>显卡类型<select data-core="gpuType"></select></label>
+              <label>显卡型号<select data-core="gpuModel"></select></label>
+              <label>屏幕尺寸<select data-core="screen"></select></label>
               <label>内存<select data-core="memory"></select></label>
               <label>硬盘<select data-core="storage"></select></label>
+              <label>亮度 · 保留未知<select data-core="brightness"></select></label>
               <label>预算<select data-core="price"></select></label>
               <label class="check-row"><input type="checkbox" data-core="multiOnly">仅多源</label>
             </div>
+            <div id="attribute-filters" aria-label="自选属性筛选"></div>
           </section>
           <div class="result-toolbar">
             <div>
-              <h2><strong id="visible-count">0</strong> 款符合条件</h2>
+              <h2 aria-live="polite"><strong id="visible-count">0</strong> 款符合条件</h2>
             </div>
             <div class="quick-filters">
               <input id="search" type="search" aria-label="搜索型号或处理器" placeholder="搜索型号、品牌或处理器">

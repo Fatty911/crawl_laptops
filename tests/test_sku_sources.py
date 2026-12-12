@@ -13,11 +13,14 @@ DOCS = Path(__file__).resolve().parents[1] / "docs"
 def test_core_controls_are_not_duplicate_filter_inputs():
     page = BeautifulSoup((DOCS / "index.html").read_text(encoding="utf-8"), "html.parser")
     controls = page.select(".core-filters [data-core]")
-    assert len(controls) == 8
+    assert len(controls) == 12
     assert {el["data-core"] for el in controls} == {
-        "brand", "cpuBrand", "gpuType", "screen", "memory", "storage", "price", "multiOnly"
+        "brand", "cpuBrand", "cpuFamily", "cpuModel", "gpuType", "gpuModel",
+        "screen", "memory", "storage", "brightness", "price", "multiOnly"
     }
     assert not page.select(".core-filters [data-filter]")
+    assert page.select_one('#add-filter[aria-controls="attribute-filters"]')
+    assert page.select_one('#attribute-filters')
     assert len(page.select("#reset-filters")) == len(page.select("#clear-filters")) == 1
     assert page.select_one("#forced-filters")
     source_line = "聚合 ZOL 热度榜、京东销量榜与 PConline 热门榜"
