@@ -53,6 +53,9 @@ def test_prepare_pages_writes_manifest_with_release_provenance(tmp_path):
 
     assert result.returncode == 0, result.stderr
     manifest = json.loads((docs_dir / "data" / "manifest.json").read_text())
+    import hashlib
+    assert manifest.pop("frontendUpdatedAt")
+    assert manifest.pop("latestSha256") == hashlib.sha256((docs_dir / "data/latest.json").read_bytes()).hexdigest()
     assert manifest == {
         "schemaVersion": 1,
         "updatedAt": "2026-07-30T01:02:03+00:00",

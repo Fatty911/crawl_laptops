@@ -79,6 +79,9 @@ a { color: inherit; }
   font-size: 12px;
 }
 
+#freshness { display: grid; gap: 3px; font-variant-numeric: tabular-nums; }
+#freshness span { display: flex; justify-content: space-between; gap: 16px; }
+#freshness strong { color: var(--green); }
 .live-dot {
   width: 8px;
   height: 8px;
@@ -564,8 +567,8 @@ footer {
 }
 
 @media (max-width: 780px) {
-  .topbar { height: 66px; }
-  .topbar-meta #freshness { display: none; }
+  .topbar { height: auto; flex-wrap: wrap; gap: 12px; padding-block: 14px; }
+  .topbar-meta { width: 100%; }
   main { padding-bottom: 36px; }
   .hero { min-height: 0; padding: 52px 0 38px; }
   .hero-copy { font-size: 14px; }

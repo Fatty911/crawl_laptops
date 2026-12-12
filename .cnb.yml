@@ -74,14 +74,10 @@ main:
         - name: install-deps
           script: |
             set -eu
-            if [ -n "${AWS_CODEBERG_TAG:-}" ]; then
-              test -z "${AWS_RAW_ID:-}"
-            else
-              test -n "$AWS_RAW_ID"
-              test -n "$AWS_RAW_SHA256"
-              test -n "$AWS_RAW_PERIOD"
-              test -n "$AWS_PRODUCER_SHA"
-            fi
+            test -n "$AWS_RAW_ID"
+            test -n "$AWS_RAW_SHA256"
+            test -n "$AWS_RAW_PERIOD"
+            test -n "$AWS_PRODUCER_SHA"
             python -m pip install -r requirements.txt
         - name: 获取线上发布基线
           script: |
@@ -111,20 +107,11 @@ main:
             PY
         - name: 校验AWS批次并合并审计发布
           timeout: 25m
-          script: |
-            set -e
-            if [ -n "${AWS_CODEBERG_TAG:-}" ]; then
-              test "$(cat /tmp/cnb-verified-baseline-assets/selected-release.txt)" = "$AWS_CODEBERG_TAG"
-              python scripts/audit_pages_payload.py --payload baseline/laptops-latest.json
-              cp -R /tmp/cnb-verified-baseline-site/. docs/
-            else
-              python -m scripts.process_aws_batch
-            fi
+          script: python -m scripts.process_aws_batch
         - name: 发布到Cloudflare Pages
           image: node:22
           script: |
             set -e
-            if [ -n "${AWS_CODEBERG_TAG:-}" ]; then exit 0; fi
             if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
               echo "❌ 未注入 CLOUDFLARE_API_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
               exit 1
@@ -149,63 +136,20 @@ main:
               sleep 15
             done
             [ "$OK" = 1 ] || { echo "❌ wrangler 两次部署均失败"; exit 1; }
-        - name: 发布到Codeberg Pages
-          script: |
-            if [ -n "${AWS_RAW_ID:-}" ]; then
-              echo "Codeberg uses a separate verified Release dispatch after primary readback"
-              exit 0
-            fi
-            if [ -z "$CODEBERG_TOKEN" ]; then
-              echo "未注入 CODEBERG_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
-              exit 1
-            fi
-            set -e
-            # Codeberg blocks shared CNB egress; validate a fresh proxy before push.
-            pkill -x mihomo || true
-            unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
-            : > /tmp/codeberg-proxy.env
-            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --test-url https://codeberg.org
-            sed 's/^\([A-Za-z_][A-Za-z0-9_]*\)=/export \1=/' /tmp/codeberg-proxy.env > /tmp/codeberg-proxy.sh
-            . /tmp/codeberg-proxy.sh
-            if [ "${PROXY_ENABLED:-false}" != "true" ] || [ -z "${HTTPS_PROXY:-}" ]; then
-              echo "Codeberg proxy unavailable; refusing direct push"
-              exit 1
-            fi
-            curl --fail --silent --show-error --location --proxy "$HTTPS_PROXY" --connect-timeout 20 --max-time 60 https://codeberg.org -o /dev/null
-            W=$(mktemp -d)
-            cp -r docs/. "$W/"
-            printf '%s\n' 'nbs3.jiucai.eu.org' > "$W/.domains"
-            cd "$W"
-            git init -q -b pages
-            git config user.email "xuerui911@gmail.com"
-            git config user.name "Fatty911"
-            git add -A
-            git commit -qm "pages: crawl publish $(date +%Y%m%d%H%M%S)"
-            printf '#!/bin/sh\ncase "$1" in *sername*) echo xuerui911;; *) printf "%%s" "$CODEBERG_TOKEN";; esac\n' > /tmp/cb-askpass.sh
-            chmod +x /tmp/cb-askpass.sh
-            GIT_ASKPASS=/tmp/cb-askpass.sh git push -q --force "https://codeberg.org/xuerui911/crawl-laptops.git" pages:pages
-            rm -f /tmp/cb-askpass.sh
-            rm -rf "$W"
-
         - name: 线上验收
           timeout: 20m
           script: |
             set -e
             python - <<'PY'
-            import os
             from concurrent.futures import ThreadPoolExecutor
             from scripts.aws_batch import SITES
             from scripts.prepare_cnb_pages import verify
             def check(site):
                 verify("docs", "https://" + site, attempts=42, interval=12)
-            targets = SITES[2:] if os.getenv("AWS_CODEBERG_TAG") else SITES[:2]
+            targets = SITES
             with ThreadPoolExecutor(max_workers=len(targets)) as executor:
                 list(executor.map(check, targets))
             PY
-      failStages:
-        - name: 清理代理
-          script: python scripts/setup_proxy_runtime.py --clear 2>/dev/null || true
-
   pull_request:
     - stages:
         - name: NPC-PR审查

@@ -35,11 +35,23 @@
   const display = (value, suffix = "") =>
     value === null || value === undefined || value === "" ? "—" : `${escapeHtml(value)}${suffix}`;
 
+  const quote = (item) => [item.price, item.historical_price].find(
+    n => typeof n === "number" && Number.isFinite(n) && n > 0
+  );
+  const priceLabel = (item) => !quote(item) ? "" :
+    item.price > 0 ? "参考价格" : "ZOL 历史报价 · 2026-08";
+  const stamp = (iso) => {
+    if (!iso || !Number.isFinite(Date.parse(iso))) return "待更新";
+    return new Intl.DateTimeFormat("sv-SE", {
+      timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+    }).format(new Date(iso));
+  };
   const money = (value) => {
     const number = Number(value);
-    return Number.isFinite(number)
+    return Number.isFinite(number) && number > 0
       ? `¥${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 }).format(number)}`
-      : "价格待确认";
+      : "暂无报价";
   };
 
   const fieldTemplates = {
@@ -130,7 +142,7 @@
       <td>${display(item.storage_gb, "GB")}</td>
       <td>${display(item.storage_slots, "×M.2")}<span class="subtle">${display(item.storage_protocol)}</span></td>
       <td>${display(item.cooling)}</td>
-      <td><span class="price">${money(item.price)}</span><span class="subtle">参考价格</span></td>
+      <td><span class="price">${money(quote(item))}</span><span class="subtle">${priceLabel(item)}</span></td>
       <td>${sourceBadges(item)}<span class="subtle">榜单 #${display(item.source_rank)}</span></td>
     </tr>`;
   }
@@ -189,7 +201,7 @@
     return `<article class="laptop-card ${multi ? "multi-source" : ""}">
       <div class="card-top"><div><a class="model-name" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(item.title || item.model)}</a>
       <span class="subtle">${escapeHtml(item.brand || "")} · 综合榜 #${display(item.source_rank)}</span></div>
-      <span class="price">${money(item.price)}</span></div>
+      <span class="price">${money(quote(item))}</span><small class="subtle">${priceLabel(item)}</small></div>
       ${tags(item)}
       <div class="card-specs">
         <div><span>处理器</span><strong>${display(item.cpu)}</strong></div>
@@ -266,8 +278,8 @@
       if (!passesNumber(item.memory_gb, f.memoryMin)) return false;
       if (!passesNumber(item.storage_gb, f.storageMin)) return false;
       if (!passesNumber(item.battery_wh, f.batteryMin)) return false;
-      if (f.priceMin !== null && !(Number(item.price) >= f.priceMin)) return false;
-      if (f.priceMax !== null && !(Number(item.price) <= f.priceMax)) return false;
+      if (f.priceMin !== null && !(quote(item) >= f.priceMin)) return false;
+      if (f.priceMax !== null && !(quote(item) <= f.priceMax)) return false;
       if (f.numpadOnly && !item.numeric_keypad) return false;
       if (f.backlightOnly && !item.keyboard_backlight) return false;
       if (f.multiOnly && !(Number(item.source_count) >= 2)) return false;
@@ -299,7 +311,7 @@
       case "source_rank":
         return -(item.source_count || 0) * 1e9 + (item.source_rank ?? large);
       case "price":
-        return item.price ?? large;
+        return quote(item) ?? large;
       case "screen_size":
         return parseFloat(item.screen_size) || 0;
       case "refresh_rate":
@@ -324,6 +336,7 @@
   }
 
   function compareField(a, b, field, dir) {
+    if (field === "price" && (!quote(a) || !quote(b))) return Number(!quote(a)) - Number(!quote(b));
     const va = sortFieldValue(a, field);
     const vb = sortFieldValue(b, field);
     if (typeof va === "string" || typeof vb === "string") {
@@ -508,9 +521,11 @@
       $("#total-count").textContent = state.items.length;
       $("#multi-count").textContent = state.items.filter((item) => Number(item.source_count) >= 2).length;
       $("#source-count").textContent = Array.isArray(payload.sources) ? payload.sources.length : 0;
-      $("#freshness").textContent = payload.generated_at
-        ? `更新于 ${new Date(payload.generated_at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}`
-        : "已加载最新数据";
+      $("#freshness").innerHTML = [
+        ["数据爬取时间", payload.crawledAt],
+        ["数据处理时间", payload.generated_at],
+        ["前端格式变化时间", payload.frontendUpdatedAt],
+      ].map(([label, value]) => `<span>${label} <strong>${stamp(value)}</strong></span>`).join("");
       renderForcedFilters();
       renderFilterGroups();
       renderSortRules();

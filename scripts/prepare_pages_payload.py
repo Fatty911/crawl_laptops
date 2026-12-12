@@ -5,13 +5,36 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
+import hashlib
+import os
+import subprocess
 from pathlib import Path
 
 try:
     from scripts.audit_pages_payload import audit_payload
 except ModuleNotFoundError:
     from audit_pages_payload import audit_payload
+
+
+def enrich_display(payload):
+    root = Path(__file__).resolve().parents[1]
+    raw = (root / "crawl_state/zol/items.jsonl").read_bytes().replace(b"\r\n", b"\n")
+    # Only use the dated snapshot, never label future crawl progress as August quotes.
+    if hashlib.sha256(raw).hexdigest() == "2ab23f3a809586170a45622ff46bb54716d8f467570478bc759eb6c2776ad02b":
+        catalog = {r["source_url"]: r for r in map(json.loads, raw.splitlines())}
+        for item in payload["items"]:
+            item.pop("historical_price", None)
+            if item.get("price") and item["price"] > 0:
+                continue
+            url = item.get("source_urls", {}).get("ZOL")
+            old = catalog.get(url)
+            if (old and old["title"] == item.get("title") and (old.get("price") or 0) > 0
+                    and "ZOL" in item["atomic_source_names"]):
+                item["historical_price"] = old["price"]
+    if os.getenv("GITHUB_ACTIONS") == "true" or not payload.get("frontendUpdatedAt"):
+        payload["frontendUpdatedAt"] = subprocess.check_output(
+            ["git", "log", "-1", "--format=%cI", "--", "docs/app.js", "docs/index.html", "docs/style.css"],
+            cwd=root, text=True).strip()
 
 
 def main() -> int:
@@ -24,6 +47,7 @@ def main() -> int:
     errors = audit_payload(payload)
     if errors:
         raise SystemExit("invalid release payload: " + "; ".join(errors))
+    enrich_display(payload)
     docs_data = Path(args.docs_dir) / "data"
     docs_data.mkdir(parents=True, exist_ok=True)
     (docs_data / "latest.json").write_text(
@@ -52,6 +76,10 @@ def main() -> int:
             "filterConditions": "data/filter_conditions.json",
         },
     }
+    for field in ("crawledAt", "frontendUpdatedAt", "aws", "zolCheckpoint"):
+        if payload.get(field):
+            manifest[field] = payload[field]
+    manifest["latestSha256"] = hashlib.sha256((docs_data / "latest.json").read_bytes()).hexdigest()
     (docs_data / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
         encoding="utf-8",

@@ -1,0 +1,6 @@
+{
+  "rewrites": [
+    { "source": "/", "destination": "/api/site?asset=index.html" },
+    { "source": "/:asset*", "destination": "/api/site?asset=:asset*" }
+  ]
+}

@@ -163,7 +163,7 @@ def release_tag(origin):
     return "cnb-data-" + tag(origin["period"], origin["sha256"])
 
 
-def readback(origin, sites=SITES[:2]):
+def readback(origin, sites=SITES):
     release = github_api().get_release(release_tag(origin))
     if (not release or release["draft"] or release["prerelease"]
             or release.get("tag_name") != release_tag(origin)):
@@ -191,51 +191,6 @@ def readback(origin, sites=SITES[:2]):
             raise ValueError(f"{site} payload mismatch")
 
 
-def quota_available():
-    token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "quota").read_text().strip()
-    response = requests.get("https://codeberg.org/api/v1/user/quota/check",
-                            params={"subject": "size:repos:all"}, headers={"Authorization": "token " + token},
-                            allow_redirects=False, timeout=20)
-    response.raise_for_status()
-    return response.json() is True
-
-
-def mirror_tick(state, now, save):
-    """An unavailable secondary host must not replay the merge or stall the next cycle."""
-    mirror = state.setdefault("codeberg", {"status": "pending"})
-    if mirror["status"] == "verified":
-        return
-    if mirror.get("run") and not mirror["run"].get("failed"):
-        result = build_status(mirror["commit"], mirror["run"], save)
-        if result["status"] == "success":
-            readback(state["origin"], SITES[2:])
-            mirror["status"] = "verified"
-        elif result["status"] in ("error", "failed", "cancel", "canceled"):
-            mirror["run"]["failed"] = True
-            mirror["status"] = "failed"
-        save()
-        return
-    day = now.astimezone(BEIJING).date().isoformat()
-    if mirror.get("checked") == day:
-        return
-    mirror["checked"] = day
-    if not quota_available():
-        mirror["status"] = "quota_blocked"
-        save()
-        return
-    mirror["commit"] = cnb("git/branches/main")["commit"]["sha"]
-    release = release_tag(state["origin"])
-    mirror["run"] = {"title": f"codeberg {release} {day}"}
-    mirror["status"] = "pending"
-    save()
-    response = cnb("build/start", body={
-        "branch": "main", "sha": mirror["commit"], "event": "api_trigger", "sync": "false",
-        "title": mirror["run"]["title"], "env": {"AWS_CODEBERG_TAG": release}})
-    if response.get("success") is True and response.get("sn"):
-        mirror["run"]["sn"] = response["sn"]
-        save()
-
-
 def tick(directory, now, commit):
     local = now.astimezone(BEIJING)
     if not (10, 30) <= (local.hour, local.minute) < (17, 0):
@@ -247,11 +202,6 @@ def tick(directory, now, commit):
         if state.get("failures", 0) >= 2:
             raise RuntimeError("two failed batches, circuit open")
         if cycle <= state["period"]:
-            if state["phase"] == "accepted":
-                def save_mirror():
-                    atomic(ledger, state)
-                    atomic(directory / state["period"] / "receipt.json", state)
-                mirror_tick(state, now, save_mirror)
             return state["phase"]
         state = {"failures": state.get("failures", 0)}
     state.setdefault("started", now.isoformat())
@@ -341,10 +291,7 @@ def tick(directory, now, commit):
             previous = json.loads(cache.read_bytes()) if cache.exists() else {}
             atomic(cache, {**previous, **batch["sources"]})
             state["failures"] = 0
-            state["codeberg"] = {"status": "pending"}
-            finish("accepted")
-            mirror_tick(state, now, lambda: finish("accepted"))
-            return "accepted"
+            return finish("accepted")
         if phase == "quarantined":
             return finish(phase)
         if phase == "retry":
@@ -362,8 +309,6 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = tick(STATE, datetime.now(timezone.utc), (ROOT / "REVISION").read_text().strip())
         print("laptop batch", result)
-        if result == "accepted":
-            print("Codeberg", json.loads((STATE / "state.json").read_bytes())["codeberg"]["status"])
         return 1 if result == "quarantined" else 0
 
 

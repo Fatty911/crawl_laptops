@@ -1,6 +1,7 @@
 """Process one immutable AWS snapshot in CNB. No crawler network access here."""
 
 import json
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -42,7 +43,9 @@ def receive(api, directory):
     if not re.fullmatch("[0-9a-f]{40}", producer):
         raise ValueError("invalid producer commit")
     local_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
-    if api.request("GET", "/commits/" + producer)["commit"]["tree"]["sha"] != local_tree:
+    refresh = os.getenv("AWS_REFRESH_TAG")
+    revision = "main" if refresh else producer
+    if api.request("GET", "/commits/" + revision)["commit"]["tree"]["sha"] != local_tree:
         raise ValueError("consumer and producer Git trees differ")
     release = api.request("GET", "/releases/" + release_id)
     if (release["id"] != int(release_id) or release.get("draft") is not True
@@ -60,7 +63,19 @@ def run(script, *args):
     subprocess.run([sys.executable, "scripts/" + script + ".py", *args], check=True)
 
 
-def process(batch, origin, directory, history=()):
+def stage(batch, origin, source, frontend, checkpoint=None):
+    payload = json.loads(source.read_bytes())
+    payload["aws"] = origin
+    payload["crawledAt"] = max(datetime.fromisoformat(row["fetched_at"])
+                               for rows in batch["sources"].values() for row in rows).isoformat()
+    payload["frontendUpdatedAt"] = frontend
+    if checkpoint:
+        payload["zolCheckpoint"] = checkpoint
+    source.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    run("prepare_pages_payload", "--input", source, "--docs-dir", DOCS)
+
+
+def process(batch, origin, directory, frontend, history=()):
     inputs = []
     for name in HOSTS:
         records = batch["sources"].get(name, [])
@@ -79,14 +94,7 @@ def process(batch, origin, directory, history=()):
     run("preserve_publish_baseline", "--candidate", candidate, "--baseline", BASE, "--output", output)
     run("verify_publish_superset", "--baseline", BASE, "--candidate", output)
     run("audit_pages_payload", "--payload", output, "--baseline", BASE)
-    run("prepare_pages_payload", "--input", output, "--docs-dir", DOCS)
-    manifest = DOCS / "data/manifest.json"
-    doc = json.loads(manifest.read_bytes())
-    doc["aws"] = origin
-    if history:
-        doc["zolCheckpoint"] = HISTORY
-    doc["latestSha256"] = digest((DOCS / "data/latest.json").read_bytes())
-    manifest.write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    stage(batch, origin, output, frontend, HISTORY if history else None)
 
 
 def main():
@@ -101,13 +109,23 @@ def main():
         baseline_tag = BASE_TAG.read_text().strip()
         output_tag = "cnb-data-" + tag(origin["period"], origin["sha256"])
         replay = origin == previous and baseline_tag == output_tag
-        if replay:
+        frontend = max(api.request("GET", "/commits?per_page=1&path=docs/" + filename)[0]
+                       ["commit"]["committer"]["date"] for filename in ("index.html", "app.js", "style.css"))
+        refresh = os.getenv("AWS_REFRESH_TAG")
+        if refresh:
+            if refresh != baseline_tag or previous != origin or digest(BASE.read_bytes()) != prior["latestSha256"]:
+                raise ValueError("frontend refresh requires the exact published batch")
+            output_tag += "-ui-" + subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], text=True).strip()
+            replay = False
+            run("audit_pages_payload", "--payload", BASE)
+            stage(batch, origin, BASE, frontend, prior.get("zolCheckpoint"))
+        elif replay:
             # A mirror may have failed after the immutable primary release was published.
             shutil.copytree(PRIOR_SITE, DOCS, dirs_exist_ok=True)
         else:
             if previous.get("period", "") >= origin["period"]:
                 raise ValueError("refusing stale or conflicting period")
-            process(batch, origin, directory, archived_zol() if not previous else ())
+            process(batch, origin, directory, frontend, archived_zol() if not previous else ())
         if select_release(api, allow_legacy=False)["tag_name"] != baseline_tag:
             raise ValueError("baseline changed during processing")
         if replay:
