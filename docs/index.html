@@ -26,16 +26,13 @@
     <main>
       <section class="hero">
         <div>
-          <p class="eyebrow">FULL-SIZE · PERFORMANCE · VERIFIED</p>
-          <h1>把真正合适的<br><em>全尺寸性能本</em>留下来。</h1>
-          <p class="hero-copy">
-            聚合 ZOL 热度榜、京东销量榜与 PConline 热门榜，只发布有数字小键盘、键盘背光和 H 系高性能处理器的机型。
-          </p>
+          <h1>全尺寸性能本</h1>
+          <p class="hero-copy">数字小键盘 · 键盘背光 · H 系或已核验的桌面级处理器</p>
         </div>
         <div class="hero-stats" aria-label="数据概览">
-          <div><strong id="total-count">—</strong><span>已发布机型</span></div>
+          <div><strong id="total-count">—</strong><span>已发布配置</span></div>
           <div><strong id="multi-count">—</strong><span>多源交叉验证</span></div>
-          <div><strong id="source-count">—</strong><span>原子数据源</span></div>
+          <div><strong id="source-count">—</strong><span>数据来源</span></div>
         </div>
       </section>
 
@@ -57,20 +54,41 @@
         </aside>
 
         <div class="results">
+          <section class="core-filters" aria-labelledby="core-title">
+            <div class="core-heading">
+              <h2 id="core-title">核心筛选条件</h2>
+              <button id="clear-filters" type="button">清空筛选</button>
+              <button id="reset-filters" type="button">恢复默认</button>
+            </div>
+            <div class="core-fields">
+              <label>品牌<select data-core="brand"></select></label>
+              <label>处理器<select data-core="cpuBrand"></select></label>
+              <label>显卡<select data-core="gpuType">
+                <option value="">全部</option>
+                <option value="hide">隐藏独显</option>
+                <option value="integrated">仅集显</option>
+                <option value="dedicated">仅独显</option>
+              </select></label>
+              <label>屏幕<select data-core="screen"></select></label>
+              <label>内存<select data-core="memory"></select></label>
+              <label>硬盘<select data-core="storage"></select></label>
+              <label>预算<select data-core="price"></select></label>
+              <label class="check-row"><input type="checkbox" data-core="multiOnly">仅多源</label>
+            </div>
+          </section>
           <div class="result-toolbar">
             <div>
-              <h2><strong id="visible-count">0</strong> 款符合当前条件</h2>
+              <h2><strong id="visible-count">0</strong> 款符合条件</h2>
             </div>
             <div class="quick-filters">
               <input id="search" type="search" aria-label="搜索型号或处理器" placeholder="搜索型号、品牌或处理器">
               <button id="filter-toggle" type="button" aria-controls="filter-panel" aria-expanded="false">全部筛选 <span id="active-filter-count">0</span></button>
-              <button id="clear-filters" type="button">清空筛选</button>
-              <button id="reset-filters" type="button">恢复默认</button>
+              <span class="sku-hint">点击具体配置查看来源</span>
             </div>
             <div class="toolbar-actions">
               <div class="sort-builder">
                 <div class="sort-builder-head">
-                  <span>排序（Excel 式多级）</span>
+                  <span>多级排序</span>
                   <button type="button" id="add-sort" title="添加排序关键字">+ 添加关键字</button>
                 </div>
                 <div id="sort-rules"></div>

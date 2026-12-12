@@ -7,6 +7,9 @@
     config: null,
     view: window.matchMedia("(max-width: 780px)").matches ? "cards" : (localStorage.getItem("nb-view") || "table"),
     expandedSeries: new Set(),
+    // Identity keys can span several RAM/GPU variants. Use the original payload row.
+    skuIds: new WeakMap(),
+    expandedSkus: new Set(),
     sortRules: [{ field: "source_rank", dir: "asc" }],
     filters: {
       search: "",
@@ -121,18 +124,57 @@
     return `<label class="check-row"><input data-filter="${key}" type="checkbox" ${checked ? "checked" : ""}>${label}</label>`;
   }
 
+  const listingPatterns = {
+    ZOL: /^https?:\/\/detail\.zol\.com\.cn\/notebook\/index\d+\.shtml$/i,
+    PConline: /^https?:\/\/product\.pconline\.com\.cn\/notebook\/[\w-]+\/\d+\.html$/i,
+    JD: /^https?:\/\/item\.jd\.com\/\d+\.html$/i,
+    Machinike: /^https?:\/\/www\.machenike\.com\/product\/\d+\.html$/i,
+  };
+
+  function listingUrl(item, source) {
+    const pattern = Object.hasOwn(listingPatterns, source) && listingPatterns[source];
+    const url = item.source_urls?.[source] || item.source_url;
+    return pattern && typeof url === "string" && pattern.test(url) ? url : "";
+  }
+
   function sourceBadges(item) {
-    const sources = Array.isArray(item.atomic_source_names) ? item.atomic_source_names : [];
-    const unverified = Array.isArray(item.keyboard_unverified_sources) ? item.keyboard_unverified_sources : [];
+    const sources = item.atomic_source_names || [];
     return `<div class="source-badges ${sources.length > 1 ? "multi" : ""}">${
-      sources.map((source) => {
-        const label = unverified.includes(source) ? `${source}(未验证键盘)` : source;
-        const url = item.source_urls?.[source];
-        return /^https?:\/\//i.test(url) ?
-          `<a class="source-badge" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(label)}</a>` :
-          `<span class="source-badge">${escapeHtml(label)}</span>`;
+      sources.map(source => {
+        const note = item.keyboard_unverified_sources?.includes(source) ? "(未验证键盘)" : "";
+        return `<span class="source-badge">${escapeHtml(source)}${note}</span>`;
       }).join("")
     }</div>`;
+  }
+
+  function sourceList(item) {
+    const names = { ZOL: "中关村在线", PConline: "太平洋电脑网", JD: "京东", Machinike: "机械师官网" };
+    const links = (item.atomic_source_names || []).map(source => {
+      const url = listingUrl(item, source);
+      const label = escapeHtml(source) + (Object.hasOwn(names, source) ? " · " + names[source] : "");
+      const rank = item.source_ranks?.[source];
+      const note = item.keyboard_unverified_sources?.includes(source) ? "该来源未验证键盘" : "";
+      const caption = [Number.isInteger(rank) && rank > 0 ? "榜单 #" + rank : "", note].filter(Boolean).join(" · ");
+      const content = url
+        ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${label} ↗</a>`
+        : `<span>${label} · 暂无可确认的商品链接</span>`;
+      return `<li>${content}${caption ? `<small>${caption}</small>` : ""}</li>`;
+    }).join("");
+    return `<div class="source-list"><strong>数据来源</strong><ul>${links || "<li>暂无可确认的商品链接</li>"}</ul></div>`;
+  }
+
+  function skuButton(item, view) {
+    const id = state.skuIds.get(item);
+    return `<button type="button" class="model-name sku-toggle" aria-controls="${view}-sources-${id}"
+      aria-expanded="${state.expandedSkus.has(id)}">${escapeHtml(item.title || item.model)}</button>`;
+  }
+
+  function skuSources(item, view) {
+    const id = state.skuIds.get(item);
+    const open = state.expandedSkus.has(id);
+    const attrs = `class="sku-sources" id="${view}-sources-${id}" ${open ? "" : "hidden"}`;
+    const content = open ? sourceList(item) : "";
+    return view === "table" ? `<tr ${attrs}><td colspan="12">${content}</td></tr>` : `<div ${attrs}>${content}</div>`;
   }
 
   function tags(item) {
@@ -152,10 +194,9 @@
   }
 
   function rowTemplate(item) {
-    const url = item.source_url || Object.values(item.source_urls || {})[0] || "#";
     const multi = Number(item.source_count) >= 2;
-    return `<tr class="${multi ? "multi-source" : ""}">
-      <td><a class="model-name" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(item.title || item.model)}</a>
+    return `<tr data-sku="${state.skuIds.get(item)}" class="${multi ? "multi-source" : ""}">
+      <td>${skuButton(item, "table")}
         <span class="subtle">${escapeHtml(item.brand || "品牌待确认")}</span>${tags(item)}</td>
       <td>${display(item.cpu)}</td>
       <td>${display(item.gpu)}</td>
@@ -168,7 +209,7 @@
       <td><div class="ports">${Array.isArray(item.ports) && item.ports.length ? `<details><summary>${item.ports.length} 组接口</summary>${escapeHtml(item.ports.join(" · "))}</details>` : "—"}</div></td>
       <td><span class="price">${money(quote(item))}</span><span class="subtle">${priceLabel(item)}</span></td>
       <td>${sourceBadges(item)}<span class="subtle">榜单 #${display(item.source_rank)}</span></td>
-    </tr>`;
+    </tr>${skuSources(item, "table")}`;
   }
 
   // SPU 级系列识别：型号剥离括号配置后缀（联想拯救者Y7000 2025(i7.../16GB...) -> 联想拯救者Y7000 2025）
@@ -217,12 +258,11 @@
   }
 
   function cardTemplate(item) {
-    const url = item.source_url || Object.values(item.source_urls || {})[0] || "#";
     const multi = Number(item.source_count) >= 2;
-    return `<article class="laptop-card ${multi ? "multi-source" : ""}">
-      <div class="card-top"><div><a class="model-name" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(item.title || item.model)}</a>
+    return `<article data-sku="${state.skuIds.get(item)}" class="laptop-card ${multi ? "multi-source" : ""}">
+      <div class="card-top"><div>${skuButton(item, "card")}
       <span class="subtle">${escapeHtml(item.brand || "")} · 综合榜 #${display(item.source_rank)}</span></div>
-      <span class="price">${money(quote(item))}</span><small class="subtle">${priceLabel(item)}</small></div>
+      <div class="card-quote"><span class="price">${money(quote(item))}</span><small class="subtle">${priceLabel(item)}</small></div></div>
       ${tags(item)}
       <div class="card-specs">
         <div><span>处理器</span><strong>${display(item.cpu)}</strong></div>
@@ -231,7 +271,8 @@
         <div><span>内存 / 存储</span><strong>${display(item.memory_gb, "GB")} / ${display(item.storage_gb, "GB")}</strong></div>
       </div>
       ${skuList(item)}
-      <div class="card-footer">${sourceBadges(item)}<a href="${escapeHtml(url)}" target="_blank" rel="noopener">查看来源 →</a></div>
+      <div class="card-footer">${sourceBadges(item)}</div>
+      ${skuSources(item, "card")}
     </article>`;
   }
 
@@ -463,6 +504,7 @@
   }
 
   function updateActiveFilterCount() {
+    syncCoreFilters();
     const f = state.filters;
     const chips = [];
     for (const [key, [, label, unit]] of Object.entries(ranges)) {
@@ -493,6 +535,25 @@
   }
 
   document.addEventListener("click", (e) => {
+    const sku = e.target.closest("[data-sku]");
+    if (sku) {
+      if (e.target.closest("a, details, .sku-sources, input, select, button:not(.sku-toggle)")) return;
+      if (!e.target.closest(".sku-toggle") && !window.getSelection()?.isCollapsed) return;
+      const id = Number(sku.dataset.sku);
+      const item = state.items[id];
+      const open = !state.expandedSkus.has(id);
+      if (open) state.expandedSkus.add(id);
+      else state.expandedSkus.delete(id);
+      // Toggle in place so keyboard focus and the table scroll position survive.
+      for (const node of document.querySelectorAll(`[data-sku="${id}"]`)) {
+        const toggle = node.querySelector(".sku-toggle");
+        const panel = document.getElementById(toggle.getAttribute("aria-controls"));
+        toggle.setAttribute("aria-expanded", String(open));
+        panel.hidden = !open;
+        if (open) (panel.cells?.[0] || panel).innerHTML = sourceList(item);
+      }
+      return;
+    }
     const btn = e.target.closest(".spu-toggle");
     if (!btn) return;
     const key = btn.dataset.spuKey;
@@ -594,10 +655,76 @@
     $("#table-view").addEventListener("scroll", position, { passive: true });
   }
 
+  // Header, full-panel and compact controls use one set of applied filter values.
+  const presets = {
+    screen: [15.6, 16, 17, 18],
+    memory: [16, 24, 32, 48, 64],
+    storage: [512, 1024, 2048, 4096],
+    price: [4000, 5000, 6000, 8000, 10000, 15000],
+  };
+
+  const filterInput = key => $(`[data-filter="${key}"]`);
+
+  function bindCoreFilters() {
+    for (const input of document.querySelectorAll("[data-core]")) {
+      const key = input.dataset.core;
+      if (presets[key]) {
+        input.add(new Option("不限", ""));
+        const unit = ranges[key][2];
+        for (const number of presets[key]) {
+          const label = key === "price" ? "≤ ¥" + number : "≥ " + number + " " + unit;
+          input.add(new Option(label, String(number)));
+        }
+      } else if (key === "brand" || key === "cpuBrand") {
+        input.innerHTML = filterInput(key).innerHTML;
+      }
+      input.addEventListener("change", () => {
+        if (presets[key]) {
+          filterInput(key + "Min").value = key === "price" ? "" : input.value;
+          filterInput(key + "Max").value = key === "price" ? input.value : "";
+        } else if (key === "gpuType") {
+          filterInput("hideDedicated").checked = input.value === "hide";
+          filterInput(key).value = input.value === "hide" ? "" : input.value;
+        } else if (input.type === "checkbox") {
+          filterInput(key).checked = input.checked;
+        } else {
+          filterInput(key).value = input.value;
+        }
+        onFilterChange();
+      });
+    }
+  }
+
+  function syncCoreFilters() {
+    const f = state.filters;
+    for (const input of document.querySelectorAll("[data-core]")) {
+      const key = input.dataset.core;
+      if (input.type === "checkbox") {
+        input.checked = Boolean(f[key]);
+      } else if (presets[key]) {
+        input.querySelector("[data-custom]")?.remove();
+        const lo = f[key + "Min"], hi = f[key + "Max"];
+        const value = key === "price" ? hi : lo;
+        const opposite = key === "price" ? lo : hi;
+        if (opposite != null || (value != null && !presets[key].includes(value))) {
+          const text = lo == null ? "≤ " + hi : hi == null ? "≥ " + lo : lo + "–" + hi;
+          const option = new Option(text + " " + ranges[key][2], "custom");
+          option.dataset.custom = "";
+          option.disabled = true;
+          input.add(option);
+          input.value = "custom";
+        } else input.value = value ?? "";
+      } else {
+        input.value = key === "gpuType" && !f.gpuType && f.hideDedicated ? "hide" : f[key] || "";
+      }
+    }
+  }
+
   function bindControls() {
     $("#search").addEventListener("input", onFilterChange);
     $("#clear-filters").addEventListener("click", () => resetFilters(false));
     bindColumnFilters();
+    bindCoreFilters();
     $("#active-filters").addEventListener("click", (event) => {
       const key = event.target.closest("[data-remove]")?.dataset.remove;
       if (!key) return;
@@ -668,6 +795,7 @@
       const payload = await dataResponse.json();
       state.config = await configResponse.json();
       state.items = Array.isArray(payload.items) ? payload.items : [];
+      state.items.forEach((item, index) => state.skuIds.set(item, index));
       renderFilterGroups();
       // 填充 CPU/显卡型号筛选动态选项（去重排序）
       const cpuModels = [...new Set(state.items.map((i) => i.cpu).filter(Boolean))].sort();
