@@ -198,3 +198,17 @@ def test_explicit_negative_evidence_wins_conflict():
 
 def test_merge_pconline_aliases():
     assert True
+
+
+def test_primary_listing_and_rank_are_not_composed_from_other_providers():
+    from scripts.merge_data import merge_group
+    first = dict(laptop("ZOL", price=7800), source_product_id="12", extra="priority")
+    peer = dict(laptop("JD", price=7999), source_product_id="99999999", title="Other longer descriptive title")
+    merged = merge_group([first, peer])
+    assert (merged["source_product_id"], merged["source_url"], merged["title"]) == (
+        "12", first["source_url"], first["title"])
+    merged["source_urls"].pop("JD")
+    merged["source_ranks"]["JD"] = 42
+    again = merge_group([merged])
+    assert "JD" not in again["source_urls"]
+    assert again["source_ranks"]["JD"] == 42

@@ -82,6 +82,8 @@ def test_verify_retries_stale_manifest(tmp_path, monkeypatch):
     archive, expected = payload(tmp_path)
     site = tmp_path / "site"
     bridge.prepare(archive, expected, site)
+    for name in ("app.js", "style.css", "data/filter_conditions.json"):
+        (site / name).write_text(name)
     requests = []
     class Response:
         def __enter__(self):
@@ -89,14 +91,17 @@ def test_verify_retries_stale_manifest(tmp_path, monkeypatch):
         def __exit__(self, *args):
             pass
         def read(self):
-            return b"{}" if len(requests) == 1 else expected.read_bytes()
+            path = bridge.urllib.parse.urlsplit(requests[-1].full_url).path.strip("/") or "index.html"
+            if len(requests) == 1 or (len(requests) == 4 and path == "app.js"):
+                return b"stale"
+            return (site / path).read_bytes()
     def fetch(request, timeout):
         requests.append(request)
         return Response()
     monkeypatch.setattr(bridge.urllib.request, "urlopen", fetch)
     monkeypatch.setattr(bridge.time, "sleep", lambda _: None)
-    bridge.verify(site, "https://pages.example/", attempts=2)
-    assert len(requests) == 2
+    bridge.verify(site, "https://pages.example/", attempts=3)
+    assert len(requests) == 10
     assert requests[0].get_header("User-agent")
     assert requests[0].get_header("Cache-control") == "no-cache"
 

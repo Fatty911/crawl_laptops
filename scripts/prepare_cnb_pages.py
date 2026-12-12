@@ -88,6 +88,19 @@ def prepare(archive, expected_manifest, site):
     print(f"verified CNB site: {len(members)} archive members, {len(references)} references")
 
 
+def verify_assets(site, page_url):
+    root = Path(site)
+    for asset in ("index.html", "app.js", "style.css", "data/filter_conditions.json", "data/latest.json"):
+        local = root / asset
+        target = "" if asset == "index.html" else asset
+        url = urllib.parse.urljoin(page_url.rstrip("/") + "/", target)
+        req = urllib.request.Request(url + "?verify=" + str(time.time_ns()),
+                                     headers={"Cache-Control": "no-cache", "User-Agent": "laptop-pages-check"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            if response.read() != local.read_bytes():
+                raise ValueError(f"stale deployed asset: {asset}")
+
+
 def verify(site, page_url, attempts=12, interval=10):
     expected = (Path(site) / "data" / "manifest.json").read_bytes()
     url = urllib.parse.urljoin(page_url.rstrip("/") + "/", "data/manifest.json")
@@ -102,7 +115,8 @@ def verify(site, page_url, attempts=12, interval=10):
             with urllib.request.urlopen(request, timeout=30) as response:
                 actual = response.read()
             if actual == expected:
-                print("deployed manifest matches verified CNB payload byte-for-byte")
+                verify_assets(site, page_url)
+                print("deployed manifest, frontend and data match verified release")
                 return
             print(f"manifest mismatch on attempt {attempt}/{attempts}")
         except Exception as exc:

@@ -5,9 +5,9 @@
     items: [],
     filtered: [],
     config: null,
-    view: localStorage.getItem("nb-view") || (window.matchMedia("(max-width: 780px)").matches ? "cards" : "table"),
+    view: window.matchMedia("(max-width: 780px)").matches ? "cards" : (localStorage.getItem("nb-view") || "table"),
     expandedSeries: new Set(),
-    sortRules: [{ field: "source_rank", dir: "desc" }],
+    sortRules: [{ field: "source_rank", dir: "asc" }],
     filters: {
       search: "",
       hideDedicated: true,
@@ -57,24 +57,23 @@
   const fieldTemplates = {
     cpu_brand: () => selectField("cpuBrand", "处理器品牌", [["", "全部"], ["Intel", "Intel"], ["AMD", "AMD"]]),
     cpu_model: () => selectField("cpuModel", "CPU型号", [["", "全部"]]),
-    cpu_family: () => "",
+    cpu_family: () => fieldTemplates.cpu_model(),
     cpu_voltage_type: () => "",
     gpu_type: () => selectField("gpuType", "显卡类型", [["", "全部"], ["integrated", "集成显卡"], ["dedicated", "独立显卡"]]),
-    gpu: () => checkField("hideDedicated", "默认隐藏独立显卡", true),
+    gpu: () => checkField("hideDedicated", "隐藏独立显卡", true) + fieldTemplates.gpu_model(),
     gpu_model: () => selectField("gpuModel", "显卡型号", [["", "全部"]]),
-    screen_size: () => numberField("screenMin", "最小屏幕尺寸", "英寸", 0.1),
-    resolution: () => "",
-    refresh_rate: () => numberField("refreshMin", "最低刷新率", "Hz", 1),
-    memory_gb: () => numberField("memoryMin", "最低内存", "GB", 1),
-    storage_gb: () => numberField("storageMin", "最低存储", "GB", 1),
+    screen_size: () => numberField("screenMin"),
+    resolution: () => selectField("resolution", "分辨率", [["", "全部"]]) + rangeField("brightnessMin", "brightnessMax", "亮度", "nits"),
+    refresh_rate: () => numberField("refreshMin"),
+    memory_gb: () => numberField("memoryMin"),
+    storage_gb: () => numberField("storageMin"),
     numeric_keypad: () => "",
     keyboard_backlight: () => "",
-    battery_wh: () => numberField("batteryMin", "最低电池容量", "Wh", 1),
-    ports: () => "",
+    battery_wh: () => numberField("batteryMin"),
+    ports: () => selectField("portMode", "接口匹配", [["has", "包含"], ["exclude", "不包含"]]) +
+      '<label class="field">接口关键词<input data-filter="portText" type="search" placeholder="USB / HDMI"></label>',
     price: () => rangeField("priceMin", "priceMax", "价格区间", "¥"),
     brand: () => selectField("brand", "品牌", [["", "全部"]]),
-    numeric_keypad: () => checkField("numpadOnly", "仅数字小键盘", false),
-    keyboard_backlight: () => checkField("backlightOnly", "仅键盘背光", false),
     multi_source: () => checkField("multiOnly", "仅多源交叉验证", false),
   };
 
@@ -84,16 +83,30 @@
     }</select></label>`;
   }
 
-  function numberField(key, label, unit, step) {
-    return `<div class="field"><label for="filter-${key}">${label} · ${unit}</label>
-      <input id="filter-${key}" data-filter="${key}" type="number" min="0" step="${step}" placeholder="不限"></div>`;
+  const ranges = {
+    screen: ["screen_size", "屏幕尺寸", "英寸"], refresh: ["refresh_rate", "刷新率", "Hz"],
+    memory: ["memory_gb", "内存", "GB"], storage: ["storage_gb", "存储", "GB"],
+    battery: ["battery_wh", "电池容量", "Wh"], brightness: ["brightness", "亮度", "nits"],
+    price: ["price", "价格", "¥"],
+  };
+
+  function numberField(key) {
+    const prefix = key.slice(0, -3);
+    const [, label, unit] = ranges[prefix];
+    return rangeField(key, prefix + "Max", label, unit);
   }
 
   function rangeField(minKey, maxKey, label, unit) {
+    const field = ranges[minKey.slice(0, -3)][0];
+    const decimals = state.items.reduce((max, item) => {
+      const n = field === "price" ? quote(item) : item[field];
+      return Math.max(max, String(n).split(".")[1]?.length || 0);
+    }, 0);
+    const step = 10 ** -Math.min(3, decimals);
     return `<div class="field"><label>${label} · ${unit}</label><div class="range-row">
-      <input data-filter="${minKey}" type="number" min="0" placeholder="最低">
-      <input data-filter="${maxKey}" type="number" min="0" placeholder="最高">
-    </div></div>`;
+      <input data-filter="${minKey}" aria-label="${label}下限" type="number" min="0" step="${step}" placeholder="最低">
+      <input data-filter="${maxKey}" aria-label="${label}上限" type="number" min="0" step="${step}" placeholder="最高">
+    </div><small role="alert"></small></div>`;
   }
 
   function checkField(key, label, checked) {
@@ -106,7 +119,10 @@
     return `<div class="source-badges ${sources.length > 1 ? "multi" : ""}">${
       sources.map((source) => {
         const label = unverified.includes(source) ? `${source}(未验证键盘)` : source;
-        return `<span class="source-badge">${escapeHtml(label)}</span>`;
+        const url = item.source_urls?.[source];
+        return /^https?:\/\//i.test(url) ?
+          `<a class="source-badge" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(label)}</a>` :
+          `<span class="source-badge">${escapeHtml(label)}</span>`;
       }).join("")
     }</div>`;
   }
@@ -179,9 +195,6 @@
       }
       g.rows.push(row);
     });
-    groups.forEach((g) => {
-      g.rows.sort((a, b) => Number(a.source_rank || 9999) - Number(b.source_rank || 9999));
-    });
     return groups;
   }
 
@@ -233,7 +246,6 @@
     }
     document.querySelectorAll("[data-filter]").forEach((input) => {
       input.addEventListener("input", onFilterChange);
-      input.addEventListener("change", onFilterChange);
     });
   }
 
@@ -250,16 +262,55 @@
   }
 
   function onFilterChange(event) {
-    const key = event.target.dataset.filter;
-    if (!key) return;
-    state.filters[key] = event.target.type === "checkbox"
-      ? event.target.checked
-      : (event.target.type === "number" ? (event.target.value === "" ? null : Number(event.target.value)) : event.target.value);
+    const next = { search: $("#search").value };
+    let invalid = null;
+    for (const input of document.querySelectorAll("[data-filter]")) {
+      next[input.dataset.filter] = input.type === "checkbox" ? input.checked :
+        input.type === "number" ? (input.value === "" ? null : input.valueAsNumber) : input.value;
+    }
+    for (const pair of document.querySelectorAll(".range-row")) {
+      const [lo, hi] = pair.querySelectorAll("input");
+      const min = next[lo.dataset.filter], max = next[hi.dataset.filter];
+      lo.max = max ?? "";
+      hi.min = Math.max(0, min ?? 0);
+      const error = min !== null && max !== null && min > max ? "下限不能大于上限" :
+        (!lo.validity.valid || !hi.validity.valid) ? "请输入有效的非负数" : "";
+      pair.nextElementSibling.textContent = error;
+      for (const input of [lo, hi]) input.setAttribute("aria-invalid", String(Boolean(error)));
+      if (error && !invalid) invalid = lo;
+    }
+    if (invalid) {
+      if (event?.target.id === "apply-filters") {
+        invalid.closest("details").open = true;
+        invalid.focus();
+      }
+      return false;
+    }
+    if (event?.target.dataset.filter === "gpuModel" && next.gpuModel) {
+      const types = new Set(state.items.filter(row => row.gpu === next.gpuModel).map(row => row.gpu_type));
+      if (types.size === 1 && next.gpuType && !types.has(next.gpuType)) {
+        next.gpuType = $('[data-filter="gpuType"]').value = "";
+      }
+      if (types.size === 1 && types.has("dedicated")) {
+        next.hideDedicated = $('[data-filter="hideDedicated"]').checked = false;
+      }
+    }
+    if (next.gpuType === "dedicated" && next.hideDedicated) {
+      if (event?.target.dataset.filter === "hideDedicated") {
+        next.gpuType = $('[data-filter="gpuType"]').value = "";
+      } else {
+        next.hideDedicated = $('[data-filter="hideDedicated"]').checked = false;
+      }
+    }
+    state.filters = next;
     applyFilters();
+    return true;
   }
 
-  function passesNumber(value, minimum) {
-    return minimum === null || (Number.isFinite(Number(value)) && Number(value) >= minimum);
+  function inRange(value, min, max) {
+    if (min == null && max == null) return true;
+    return value != null && value !== "" && Number.isFinite(Number(value)) &&
+      (min == null || value >= min) && (max == null || value <= max);
   }
 
   function applyFilters() {
@@ -273,15 +324,15 @@
       if (f.cpuModel && item.cpu !== f.cpuModel) return false;
       if (f.gpuModel && item.gpu !== f.gpuModel) return false;
       if (f.brand && item.brand !== f.brand) return false;
-      if (!passesNumber(item.screen_size, f.screenMin)) return false;
-      if (!passesNumber(item.refresh_rate, f.refreshMin)) return false;
-      if (!passesNumber(item.memory_gb, f.memoryMin)) return false;
-      if (!passesNumber(item.storage_gb, f.storageMin)) return false;
-      if (!passesNumber(item.battery_wh, f.batteryMin)) return false;
-      if (f.priceMin !== null && !(quote(item) >= f.priceMin)) return false;
-      if (f.priceMax !== null && !(quote(item) <= f.priceMax)) return false;
-      if (f.numpadOnly && !item.numeric_keypad) return false;
-      if (f.backlightOnly && !item.keyboard_backlight) return false;
+      if (f.resolution && item.resolution !== f.resolution) return false;
+      if (f.portText?.trim()) {
+        const ports = String(item.ports || "").trim().toLowerCase();
+        if (!ports || ports.includes(f.portText.trim().toLowerCase()) === (f.portMode === "exclude")) return false;
+      }
+      for (const [key, [field]] of Object.entries(ranges)) {
+        const value = field === "price" ? quote(item) : item[field];
+        if (!inRange(value, f[key + "Min"], f[key + "Max"])) return false;
+      }
       if (f.multiOnly && !(Number(item.source_count) >= 2)) return false;
       return true;
     });
@@ -348,7 +399,7 @@
   }
 
   function sortItems() {
-    const rules = state.sortRules || [{ field: "source_rank", dir: "desc" }];
+    const rules = state.sortRules || [{ field: "source_rank", dir: "asc" }];
     state.filtered.sort((a, b) => {
       for (const rule of rules) {
         const cmp = compareField(a, b, rule.field, rule.dir);
@@ -361,7 +412,7 @@
   function renderSortRules() {
     const box = $("#sort-rules");
     if (!box) return;
-    const rules = state.sortRules || [{ field: "source_rank", dir: "desc" }];
+    const rules = state.sortRules || [{ field: "source_rank", dir: "asc" }];
     box.innerHTML = rules.map((rule, i) => {
       const fieldOptions = SORT_FIELDS.map(([val, label]) =>
         `<option value="${val}" ${rule.field === val ? "selected" : ""}>${label}</option>`).join("");
@@ -398,12 +449,25 @@
   }
 
   function updateActiveFilterCount() {
-    const defaults = { hideDedicated: true, search: "" };
-    const count = Object.entries(state.filters).filter(([key, value]) => {
-      if (key === "hideDedicated") return value !== defaults.hideDedicated;
-      return value !== null && value !== "";
-    }).length;
-    $("#active-filter-count").textContent = count;
+    const f = state.filters;
+    const chips = [];
+    for (const [key, [, label, unit]] of Object.entries(ranges)) {
+      const min = f[key + "Min"], max = f[key + "Max"];
+      if (min == null && max == null) continue;
+      const name = label + " (" + unit + ")";
+      chips.push([key, min == null ? name + " ≤ " + max : max == null ? name + " ≥ " + min :
+        min + " ≤ " + name + " ≤ " + max]);
+    }
+    for (const key of ["brand", "cpuBrand", "cpuModel", "gpuModel", "gpuType", "resolution"]) {
+      if (f[key]) chips.push([key, $(`[data-filter="${key}"]`).selectedOptions[0].textContent]);
+    }
+    if (f.search.trim()) chips.push(["search", f.search.trim()]);
+    if (f.hideDedicated) chips.push(["hideDedicated", "隐藏独显"]);
+    if (f.multiOnly) chips.push(["multiOnly", "仅多源"]);
+    if (f.portText?.trim()) chips.push(["portText", (f.portMode === "exclude" ? "接口不含 " : "接口含 ") + f.portText.trim()]);
+    $("#active-filter-count").textContent = chips.length;
+    $("#active-filters").innerHTML = chips.map(([key, label]) =>
+      `<button type="button" data-remove="${key}" title="移除此条件">${escapeHtml(label)} ×</button>`).join("");
   }
 
   document.addEventListener("click", (e) => {
@@ -423,30 +487,42 @@
     renderResults();
   }
 
-  function resetFilters() {
-    state.filters = {
-      search: "", hideDedicated: true, cpuBrand: "", gpuType: "", brand: "",
-      screenMin: null, refreshMin: null, memoryMin: null, storageMin: null,
-      batteryMin: null, priceMin: null, priceMax: null,
-    };
+  function resetFilters(defaults) {
     $("#search").value = "";
     document.querySelectorAll("[data-filter]").forEach((input) => {
-      if (input.type === "checkbox") input.checked = input.dataset.filter === "hideDedicated";
+      if (input.type === "checkbox") input.checked = defaults && input.dataset.filter === "hideDedicated" &&
+        state.config?.defaults?.hide_dedicated_gpu !== false;
+      else if (input.tagName === "SELECT") input.selectedIndex = 0;
       else input.value = "";
     });
-    applyFilters();
+    onFilterChange();
   }
 
   function bindControls() {
-    $("#search").addEventListener("input", (event) => {
-      state.filters.search = event.target.value;
-      applyFilters();
+    $("#search").addEventListener("input", onFilterChange);
+    $("#clear-filters").addEventListener("click", () => resetFilters(false));
+    $("#apply-filters").addEventListener("click", (event) => {
+      if (onFilterChange(event) && window.matchMedia("(max-width: 780px)").matches) {
+        $("#filter-panel").classList.remove("is-open");
+        $("#filter-toggle").setAttribute("aria-expanded", "false");
+      }
+    });
+    $("#active-filters").addEventListener("click", (event) => {
+      const key = event.target.closest("[data-remove]")?.dataset.remove;
+      if (!key) return;
+      if (key === "search") $("#search").value = "";
+      else for (const field of ranges[key] ? [key + "Min", key + "Max"] : [key]) {
+        const input = $(`[data-filter="${field}"]`);
+        if (input.type === "checkbox") input.checked = false;
+        else input.value = "";
+      }
+      onFilterChange();
     });
     // Excel 式多级排序：添加关键字 / 切换方向 / 删除 / 改字段
     const sortBox = $("#sort-rules");
     if (sortBox) {
       $("#add-sort")?.addEventListener("click", () => {
-        const rules = state.sortRules || [{ field: "source_rank", dir: "desc" }];
+        const rules = state.sortRules || [{ field: "source_rank", dir: "asc" }];
         if (rules.length < 6) {
           rules.push({ field: "price", dir: "asc" });
           state.sortRules = rules;
@@ -479,14 +555,14 @@
         if (rmBtn) {
           const i = Number(rmBtn.dataset.sortRemove);
           state.sortRules.splice(i, 1);
-          if (!state.sortRules.length) state.sortRules = [{ field: "source_rank", dir: "desc" }];
+          if (!state.sortRules.length) state.sortRules = [{ field: "source_rank", dir: "asc" }];
           renderSortRules();
           sortItems();
           renderResults();
         }
       });
     }
-    $("#reset-filters").addEventListener("click", resetFilters);
+    $("#reset-filters").addEventListener("click", () => resetFilters(true));
     document.querySelectorAll("[data-view]").forEach((button) =>
       button.addEventListener("click", () => setView(button.dataset.view)));
     $("#filter-toggle").addEventListener("click", () => {
@@ -506,6 +582,7 @@
       const payload = await dataResponse.json();
       state.config = await configResponse.json();
       state.items = Array.isArray(payload.items) ? payload.items : [];
+      renderFilterGroups();
       // 填充 CPU/显卡型号筛选动态选项（去重排序）
       const cpuModels = [...new Set(state.items.map((i) => i.cpu).filter(Boolean))].sort();
       const gpuModels = [...new Set(state.items.map((i) => i.gpu).filter(Boolean))].sort();
@@ -517,6 +594,7 @@
       };
       fillSelect("cpuModel", cpuModels);
       fillSelect("gpuModel", gpuModels);
+      fillSelect("resolution", [...new Set(state.items.map(i => i.resolution).filter(Boolean))].sort());
       state.filters.hideDedicated = state.config?.defaults?.hide_dedicated_gpu !== false;
       $("#total-count").textContent = state.items.length;
       $("#multi-count").textContent = state.items.filter((item) => Number(item.source_count) >= 2).length;
@@ -527,11 +605,10 @@
         ["前端格式变化时间", payload.frontendUpdatedAt],
       ].map(([label, value]) => `<span>${label} <strong>${stamp(value)}</strong></span>`).join("");
       renderForcedFilters();
-      renderFilterGroups();
       renderSortRules();
       $("#status").hidden = true;
+      resetFilters(true);
       setView(state.view);
-      applyFilters();
     } catch (error) {
       $("#status").textContent = `数据加载失败：${error.message}`;
       $("#status").classList.add("error");

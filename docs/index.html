@@ -46,7 +46,11 @@
         <aside id="filter-panel" class="filters" aria-label="筛选中心">
           <div class="filter-heading">
             <div><span class="section-index">01</span><h2>筛选中心</h2></div>
-            <button id="reset-filters" type="button">重置</button>
+            <button id="reset-filters" type="button">恢复默认</button>
+          </div>
+          <div class="filter-actions">
+            <button type="button" id="clear-filters">清空筛选</button>
+            <button type="button" id="apply-filters">应用筛选</button>
           </div>
           <label class="search-box">
             <span>搜索型号或处理器</span>
@@ -80,6 +84,7 @@
             </div>
           </div>
 
+          <div id="active-filters" aria-label="已选条件"></div>
           <div id="status" class="status" role="status">正在加载最新发布数据…</div>
           <div id="table-view" class="table-shell" hidden>
             <table>
@@ -93,7 +98,7 @@
                   <th>亮度</th>
                   <th>内存</th>
                   <th>硬盘</th>
-                  <th>硬盘位 / 协议</th>
+                  <th>硬盘位<br>协议</th>
                   <th>散热</th>
                   <th>价格</th>
                   <th>来源</th>

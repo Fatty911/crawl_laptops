@@ -597,6 +597,8 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
     ordered = sorted(records, key=lambda item: (len(atomic_sources(item)), len(item)), reverse=True)
     merged = deepcopy(ordered[0])
     protected = {
+        # Keep the primary product description bound to its native link and ID.
+        "title", "model", "model_identity", "source_product_id", "source_category", "spec_url",
         "source",
         "atomic_source_names",
         "source_url",
@@ -651,7 +653,9 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
                     )
         url = record.get("source_url")
         rank = record.get("source_rank")
-        for source in record_sources:
+        # A previously merged row's top-level URL and best rank do not
+        # identify each of its contributing providers.
+        for source in record_sources if len(record_sources) == 1 else ():
             if url and source not in source_urls:
                 source_urls[source] = str(url)
             if isinstance(rank, int):
