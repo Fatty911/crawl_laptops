@@ -14,6 +14,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+try:
+    from scripts.crawler_utils import clean_catalog_fields
+except ModuleNotFoundError:
+    from crawler_utils import clean_catalog_fields
+
 SOURCE_ALIASES = {
     "zol": "ZOL",
     "中关村": "ZOL",
@@ -596,11 +601,13 @@ def _merged_bool(records: list[dict[str, Any]], field: str) -> bool | None:
 def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
     ordered = sorted(records, key=lambda item: (len(atomic_sources(item)), len(item)), reverse=True)
     merged = deepcopy(ordered[0])
+    clean_catalog_fields(merged)
     protected = {
         # Keep the primary product description bound to its native link and ID.
         "title", "model", "model_identity", "source_product_id", "source_category", "spec_url",
         "source",
         "atomic_source_names",
+        "price", "price_url", "price_checked_at", "historical_price",
         "source_url",
         "source_urls",
         "source_rank",
@@ -668,6 +675,13 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
     merged["atomic_source_names"] = sources
     merged["source"] = "+".join(sources)
     merged["source_count"] = len(sources)
+    # Carry the amount and the exact page that supplied it together.
+    offers = [r for r in records if isinstance(r.get("price"), (float, int)) and r["price"] > 0]
+    if offers:
+        best = max(offers, key=lambda r: r.get("price_checked_at") or r.get("fetched_at") or "")
+        merged["price"] = best["price"]
+        merged["price_url"] = best.get("price_url") or best.get("source_url")
+        merged["price_checked_at"] = best.get("price_checked_at") or best.get("fetched_at")
     merged["source_urls"] = source_urls
     merged["source_ranks"] = source_ranks
     merged["source_rank"] = min(source_ranks.values()) if source_ranks else None
@@ -721,6 +735,8 @@ def _cfg_compatible(a: Any, b: Any) -> bool:
 def compatible_sku(left, right):
     if any(not _cfg_compatible(left.get(k), right.get(k)) for k in ("memory_gb", "storage_gb")):
         return False
+    if left.get("screen_size") and right.get("screen_size") and abs(float(left["screen_size"]) - float(right["screen_size"])) > 0.2:
+        return False
     flags = {_coerce_bool(r.get("dedicated_gpu")) for r in (left, right)}
     if True in flags and False in flags:
         return False
@@ -737,7 +753,7 @@ def merge_records(
     # transfer keyboard facts between conflicting hardware configurations.
     groups: dict[str, list[list[dict[str, Any]]]] = {}
     for raw in records:
-        record = deepcopy(raw)
+        record = clean_catalog_fields(deepcopy(raw))
         record["atomic_source_names"] = atomic_sources(record)
         variants = groups.setdefault(build_identity_key(record), [])
         matches = [group for group in variants if all(compatible_sku(record, row) for row in group)]

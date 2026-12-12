@@ -25,7 +25,35 @@ MIRROR = "xuerui911-mirror/crawl_laptops"
 RETRIES = 2
 
 
+def freeze_peer_targets(directory):
+    """Fetch only the verified Pages catalogue for scheduling, never for raw records."""
+    target = directory / "peer-targets.json"
+    if target.exists():
+        return
+    release = github_api().request("GET", "/releases/latest")
+    if release.get("draft") or not release["tag_name"].startswith("cnb-data-"):
+        raise ValueError("unverified planning baseline")
+    expected = {asset["name"]: asset["digest"] for asset in release["assets"]}
+    for host in SITES:
+        try:
+            result = requests.get(f"https://{host}/data/latest.json", timeout=20, allow_redirects=False)
+            if result.status_code != 200 or expected["laptops-latest.json"] != "sha256:" + digest(result.content):
+                continue
+            items = result.json()["items"]
+            if len(items) >= 50:
+                atomic(target, items)
+                return
+        except requests.RequestException:
+            continue
+    raise ValueError("no matching published target snapshot")
+
+
 def collect(directory, cache):
+    if cache.exists():
+        try:
+            freeze_peer_targets(directory)
+        except (ValueError, OSError, subprocess.SubprocessError, KeyError):
+            print("planning baseline unavailable, retaining accepted source hints")
     subprocess.run(["systemctl", "start", UNIT], timeout=750, check=True)
     try:
         for _ in range(30):

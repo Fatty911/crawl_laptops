@@ -1,0 +1,65 @@
+[
+  {
+    "url": "https://product.pconline.com.cn/notebook/hp/2645939.html",
+    "title": "惠普暗影精灵11(酷睿i7-14650HX/16GB/1TB/RTX5060/2.5K/240Hz)",
+    "price": 7799,
+    "checked_at": "2026-12-12T12:44:43.991149+00:00",
+    "detail_sha256": "8af5f5c13bffc42f918bb3f5093e3221890ab515cf630c78cf6c20a4f05fc0cd"
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/lenovo/2650659.html",
+    "title": "联想拯救者Y7000P 2025(酷睿i7-14650HX/16GB/1TB/RTX5060/2.5K/240Hz)",
+    "price": 8999,
+    "checked_at": "2026-12-12T12:44:47.901415+00:00",
+    "detail_sha256": "eb31c463d2a780fafd79184ef8f7d47b2c8ea70c57333062f7a161a885ab65df"
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/hp/2916471.html",
+    "title": "惠普HyperX 暗影精灵PRO 16酷睿版(酷睿Ultra7 255HX/16GB/512GB/RTX5060/240Hz)",
+    "price": 10498,
+    "checked_at": "2026-12-12T12:45:03.319175+00:00",
+    "detail_sha256": "7919c6cbba9de7c0897f18e95e8b0baf71d7bd7ca8cf338402694348c5b40d2c"
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/mechrevo/2889452.html",
+    "title": "机械革命苍龙16 Pro(R9-9955HX/16GB/1TB/RTX5070 12G/300Hz/2.5K)",
+    "price": 11299,
+    "checked_at": "2026-12-12T12:45:08.134977+00:00",
+    "detail_sha256": "f867e02c875f5104c78cc312fd7fd26f82396af0d8664cac0a03328e86419b69"
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/lenovo/2126727.html",
+    "title": "联想拯救者Y9000X 2024(酷睿i9-14900HX/32GB/1TB/RTX4070)",
+    "price": null,
+    "checked_at": "2026-12-12T12:45:09.000583+00:00",
+    "detail_sha256": "cacaf70a705e712bc9e9c395e5057fa77b46e5cd728957af68a3d45218739644"
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/lenovo/1630767.html",
+    "title": "联想拯救者R9000K 2022(R7-6800H/16GB/1TB/RX6700M)",
+    "price": null,
+    "checked_at": "2026-12-12T12:45:17.668776+00:00",
+    "detail_sha256": "30016ac36f5b137bc28aa55d6dfe3f1cceb005031eee540a0176b445759bc9d0"
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/hp/2916491.html",
+    "title": "惠普HyperX 暗影精灵PRO 16酷睿版(酷睿Ultra7 255HX/16GB/1TB/RTX5070/240Hz)",
+    "price": 11998,
+    "checked_at": "2026-12-12T12:46:02.875228+00:00",
+    "detail_sha256": "70b599ec94c913085fda20efe4427da661557b85dd489cbb49045d0912ec9165"
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/hp/2900791.html",
+    "title": "惠普战66 2026 酷睿版(酷睿Ultra5 336H/16GB/1TB/2.5K/16英寸)",
+    "price": 12199,
+    "checked_at": "2026-12-12T12:46:03.549317+00:00",
+    "detail_sha256": "61dc40c45f14c04b3f8b9adc33f2e1a5c2c07f46c634032cb0ecf1547f53b5d2"
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/asus/2645859.html",
+    "title": "华硕天选6 Pro 锐龙版(R9-9955HX/16GB/1TB/RTX5060/2.5K/165Hz)",
+    "price": 9499,
+    "checked_at": "2026-12-12T12:46:16.989891+00:00",
+    "detail_sha256": "3e1e680f8e912415a41ad04b84e013100c6a69d423b1c74c9bd0c29c48037e13"
+  }
+]

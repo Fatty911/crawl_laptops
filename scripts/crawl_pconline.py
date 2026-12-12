@@ -12,7 +12,7 @@ from typing import Any
 
 try:
     from scripts.crawler_utils import (
-        absolute_url, clean_text, get_html, gpu_fields, infer_brand,
+        absolute_url, clean_text, clean_catalog_text, clean_catalog_fields, get_html, gpu_fields, infer_brand,
         keyboard_flags, make_session, parse_battery_wh, parse_capacity_gb,
         parse_cpu_fields, parse_number, parse_price, text_from_spec, utc_now,
         extract_brightness, extract_storage_protocol, extract_storage_slots,
@@ -20,7 +20,7 @@ try:
     from scripts.merge_data import classify_cpu_voltage, extract_cpu_model
 except ModuleNotFoundError:
     from crawler_utils import (
-        absolute_url, clean_text, get_html, gpu_fields, infer_brand,
+        absolute_url, clean_text, clean_catalog_text, clean_catalog_fields, get_html, gpu_fields, infer_brand,
         keyboard_flags, make_session, parse_battery_wh, parse_capacity_gb,
         parse_cpu_fields, parse_number, parse_price, text_from_spec, utc_now,
         extract_brightness, extract_storage_protocol, extract_storage_slots,
@@ -190,7 +190,7 @@ def parse_specs(html: Any) -> dict[str, str]:
         cells = row.select("th, td")
         if len(cells) >= 2:
             key = clean_text(cells[0].get_text(" ", strip=True)).replace("纠错", "")
-            value = clean_text(cells[1].get_text(" ", strip=True)).replace("纠错", "")
+            value = clean_catalog_text(cells[1].get_text(" ", strip=True)).replace("纠错", "")
             if key and value and len(key) <= 32:
                 specs.setdefault(key.rstrip(":："), value)
     for row in html.select("li.param-item, .parameter-item, .product-parameter-item"):
@@ -199,6 +199,35 @@ def parse_specs(html: Any) -> dict[str, str]:
         if match:
             specs.setdefault(clean_text(match.group(1)), clean_text(match.group(2)))
     return specs
+
+
+def quoted_price(node):
+    if node is None:
+        return None
+    text = clean_text(node.get_text("", strip=True))
+    match = re.fullmatch(r"(?:参考报价[:：]?\s*)?[¥￥]?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\s*元?", text)
+    if not match:
+        return None
+    amount = parse_price(text)
+    return amount if amount and amount > 0 else None
+
+
+def listing_price(html, page_url, product_url):
+    """Only accept the current product's price, never a neighbour or retail ad."""
+    from urllib.parse import urlsplit
+    product = urlsplit(product_url)
+    page = urlsplit(page_url)
+    path = product.path.removesuffix(".html")
+    if product.hostname != "product.pconline.com.cn" or page.hostname != product.hostname:
+        return None
+    if page.path == product.path:
+        return quoted_price(html.select_one(".product-meta__priceBlock .product-meta__priceStrong"))
+    if page.path == path + "_detail.html":
+        for node in html.select("a.r-price[href]"):
+            linked = urlsplit(absolute_url(BASE_URL, node["href"]))
+            if linked.hostname == product.hostname and linked.path == path + "_price.html":
+                return quoted_price(node)
+    return None
 
 
 def parse_ranking_page(html: Any, page: int) -> list[dict[str, Any]]:
@@ -234,11 +263,13 @@ def parse_ranking_page(html: Any, page: int) -> list[dict[str, Any]]:
         if not product_id:
             data_id = re.search(r"data-id=[\"']?(\d+)", str(card), re.I)
             product_id = data_id.group(1) if data_id else re.sub(r"\W+", "-", href).strip("-")
-        price_node = card.select_one(".price, .p-price, .price-type, [class*='price']")
+        wrapper = card.find_parent(class_="item-wrap") if "item-title" in card.get("class", []) else None
+        scope = wrapper or card
+        price_node = scope.select_one(".price-now") or scope.select_one(".price, .p-price, .price-type")
         rows.append(
             {
                 "title": title, "model": title, "brand": infer_brand(title),
-                "price": parse_price(price_node.get_text(" ", strip=True) if price_node else ""),
+                "price": quoted_price(price_node),
                 "currency": "CNY", "source": "PConline",
                 "atomic_source_names": ["PConline"],
                 "source_category": "PConline notebook",
@@ -254,7 +285,7 @@ def title_fields(title: str) -> dict[str, Any]:
     cpu = extract_cpu_model(title)
     cpu_brand, cpu_family = parse_cpu_fields(cpu)
     gpu_match = re.search(
-        r"\b((?:RTX|GTX)\s*\d{3,4}(?:\s*Ti)?|Radeon\s+RX\s*\d{3,4}\w*)\b",
+        r"\b((?:RTX|GTX)\s*\d{3,4}(?:\s*Ti)?|(?:Radeon\s+)?RX\s*\d{3,4}M?(?:\s*XT)?)\b",
         title, re.I,
     )
     gpu = clean_text(gpu_match.group(1)) if gpu_match else ""
@@ -287,6 +318,9 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
     except Exception as exc:
         item["crawl_warning"] = f"detail_failed:{type(exc).__name__}"
         return item
+    price = listing_price(detail, final_url, item["source_url"])
+    if price is not None:
+        item.update(price=price, price_url=final_url, price_checked_at=utc_now())
     specs = parse_specs(detail)
     detail_text = "；".join(f"{k}：{v}" for k, v in specs.items())
     numeric, backlight = keyboard_flags(detail_text)
@@ -331,7 +365,7 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
             },
         }
     )
-    return item
+    return clean_catalog_fields(item)
 
 
 def _mihomo_controller_ready() -> bool:

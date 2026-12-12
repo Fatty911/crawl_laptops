@@ -12,8 +12,10 @@ from pathlib import Path
 
 try:
     from scripts.audit_pages_payload import audit_payload
+    from scripts.catalog_evidence import apply_listing_facts
 except ModuleNotFoundError:
     from audit_pages_payload import audit_payload
+    from catalog_evidence import apply_listing_facts
 
 
 def enrich_display(payload):
@@ -47,7 +49,11 @@ def main() -> int:
     errors = audit_payload(payload)
     if errors:
         raise SystemExit("invalid release payload: " + "; ".join(errors))
+    apply_listing_facts(payload)
     enrich_display(payload)
+    errors = audit_payload(payload)
+    if errors:
+        raise SystemExit("invalid enriched payload: " + "; ".join(errors))
     docs_data = Path(args.docs_dir) / "data"
     docs_data.mkdir(parents=True, exist_ok=True)
     (docs_data / "latest.json").write_text(

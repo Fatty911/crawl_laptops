@@ -177,7 +177,7 @@ def title_spec_fields(title: str) -> dict[str, Any]:
     gpu_type, dedicated_gpu = gpu_fields("", gpu or title)
     screen_match = re.search(r"(\d{2}(?:\.\d+)?)\s*(?:英寸|吋|寸)", title)
     memory_match = re.search(
-        r"(\d{1,3})\s*G(?:B)?\s*(?:内存|运行内存|RAM)?(?=[/+\s]|$)",
+        r"(?<!\d)(\d{1,3})\s*G(?:B)?\s*(?:内存|运行内存|RAM)?(?=[/+\s【(]|$)",
         title,
         re.I,
     )
@@ -186,6 +186,8 @@ def title_spec_fields(title: str) -> dict[str, Any]:
         title,
         re.I,
     )
+    capacity_matches = [(n, unit) for n, unit in capacity_matches
+                        if unit.upper().startswith("T") or float(n) >= 128]
     numeric_keypad, keyboard_backlight = keyboard_flags(title)
     weight_match = re.search(r"(\d(?:\.\d+)?)\s*kg\b", title, re.I)
     return {

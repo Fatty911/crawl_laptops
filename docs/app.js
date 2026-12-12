@@ -38,8 +38,14 @@
   const quote = (item) => [item.price, item.historical_price].find(
     n => typeof n === "number" && Number.isFinite(n) && n > 0
   );
-  const priceLabel = (item) => !quote(item) ? "" :
-    item.price > 0 ? "参考价格" : "ZOL 历史报价 · 2026-08";
+  const priceLabel = (item) => {
+    if (!quote(item)) return "";
+    if (!(item.price > 0)) return "ZOL 历史报价 · 2026-08";
+    const date = item.price_checked_at ? " · " + stamp(item.price_checked_at).slice(0, 10) : "";
+    const label = "参考报价" + date;
+    return /^https:\/\/(?:product\.pconline\.com\.cn|detail\.zol\.com\.cn|item\.jd\.com)\//i.test(item.price_url)
+      ? `<a href="${escapeHtml(item.price_url)}" target="_blank" rel="noopener">${label}</a>` : label;
+  };
   const stamp = (iso) => {
     if (!iso || !Number.isFinite(Date.parse(iso))) return "待更新";
     return new Intl.DateTimeFormat("sv-SE", {

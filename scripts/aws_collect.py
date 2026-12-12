@@ -20,12 +20,13 @@ from scripts import crawl_jd as jd, crawl_pconline as pc, crawl_zol as zol
 from scripts.aws_batch import BACKFILL, HOSTS, MAX_ROWS, MIN_ROWS, atomic, check_rows, valid_link
 from scripts.aws_mihomo import CONTROLLER, MIXED_PORT, POOL, PROVIDER, UNIT, TYPES, config
 from scripts.crawler_utils import get_html, make_session
+from scripts.merge_data import build_identity_key, canonical_cpu_identity, compatible_sku
 
 PROXY = f"http://127.0.0.1:{MIXED_PORT}"
 CONTROL = "http://" + CONTROLLER
 PROBE = ("1.1.1.1", 443)
-SOURCES = {"JD": (jd, 4, "https://www.jd.com/"), "ZOL": (zol, 3, zol.RANKING_REFERER),
-           "PConline": (pc, 5, pc.BASE_URL + "/notebook/")}
+SOURCES = {"JD": (jd, 6, "https://www.jd.com/"), "ZOL": (zol, 6, zol.RANKING_REFERER),
+           "PConline": (pc, 12, pc.BASE_URL + "/notebook/")}
 
 
 class ProxyError(RuntimeError):
@@ -115,12 +116,16 @@ def ranking(source, page, session):
         html, url = get_html(session, target, encoding="gb18030", delay=0.35)
         rows = module.parse_ranking_page(html, page)
     session.headers["Referer"] = url
+    for row in rows:
+        if row.get("price"):
+            row.update(price_url=row["source_url"], price_checked_at=datetime.now(timezone.utc).isoformat())
     return rows
 
 
 def reuse(row, previous, now):
     """Refresh ranking/price every cycle. Never extend cached detail age on a hit."""
-    if (not previous or previous.get("crawl_warning") or not previous.get("evidence")
+    if (not previous or (row["source"] == "PConline" and not row.get("price"))
+            or previous.get("crawl_warning") or not previous.get("evidence")
             or any(row.get(k) != previous.get(k) for k in ("source", "source_product_id", "title", "source_url"))):
         return None
     age = now - datetime.fromisoformat(previous["fetched_at"])
@@ -187,7 +192,49 @@ def parallel_details(source, cards, previous, deadline):
     return records
 
 
-def collect(source, old, deadline):
+NON_NOTEBOOK = re.compile(
+    r"双肩包|背包|电脑包|公文包|手提包|音箱|无线鼠标|蓝牙鼠标|电脑支架|笔记本支架|"
+    r"屏幕挂灯|显示器挂灯|台式机/笔记本通用|盒装深度学习|电脑内胆包|笔记本保护套|键盘膜"
+)
+
+
+def choose_ranked(source, cards, peers):
+    """Keep the head of the native ranking, reserve 30 slots for peer candidates.
+
+    A scheduling match never grants a source link or product eligibility.
+    """
+    ranked = sorted(cards.values(), key=lambda r: r["source_rank"])
+    if len(ranked) <= MAX_ROWS:
+        return ranked
+    index = {}
+    missing = set()
+    for name, rows in peers.items():
+        if name == "published":
+            for row in rows:
+                if source not in row["atomic_source_names"]:
+                    key = build_identity_key(row)
+                    missing.add(key)
+                    index.setdefault(key, []).append(row)
+            continue
+        if name != source:
+            for row in rows:
+                if row.get("title") and row.get("source") == name:
+                    index.setdefault(build_identity_key(row), []).append(row)
+    head = ranked[:MAX_ROWS - 30]
+    hints = {"ZOL": zol.title_spec_fields, "PConline": pc.title_fields, "JD": jd.title_spec_fields}
+    tail = ranked[len(head):]
+    def priority(row):
+        probe = {**row, **hints[source](row["title"])}
+        cpu = canonical_cpu_identity(probe)
+        key = build_identity_key(probe)
+        overlap = re.search(r"\d{3,5}h[xsk]?$", cpu) and any(
+            compatible_sku(probe, other) for other in index.get(key, []))
+        return (0 if overlap and key in missing else 1 if overlap else 2, row["source_rank"])
+    chosen = sorted(tail, key=priority)[:MAX_ROWS - len(head)]
+    return head + sorted(chosen, key=lambda r: r["source_rank"])
+
+
+def collect(source, old, deadline, peers=None):
     module, pages, referer = SOURCES[source]
     previous = {row["source_product_id"]: row for row in old}
     cards = {}
@@ -197,18 +244,23 @@ def collect(source, old, deadline):
             try:
                 rows = ranking(source, page, session)
             except requests.RequestException:
+                if source == "PConline" and page > 1 and time.monotonic() < deadline:
+                    continue
                 if len(cards) < MIN_ROWS:
                     raise
                 break
             if not rows:
                 break
             for row in rows:
+                if source == "JD" and NON_NOTEBOOK.search(row["title"]):
+                    continue
                 if row["source_product_id"] and valid_link(source, row["source_url"]):
                     cards.setdefault(row["source_product_id"], row)
-                if len(cards) >= MAX_ROWS:
-                    break
-            if len(cards) >= MAX_ROWS:
+            if time.monotonic() >= deadline:
                 break
+        selected = choose_ranked(source, cards, peers or {})
+        print(source, "ranked", len(cards), "selected", len(selected), flush=True)
+        cards = {r["source_product_id"]: r for r in selected}
         check_rows(source, list(cards.values()))
         if module != jd:
             return parallel_details(source, cards, previous, deadline)
@@ -246,6 +298,9 @@ def worker(directory, cache):
     check_strategy()
     print("Mihomo ready, healthy nodes", check_live(), flush=True)
     old = json.loads(cache.read_bytes()) if cache.exists() else {}
+    targets = directory / "peer-targets.json"
+    if targets.exists():
+        old["published"] = json.loads(targets.read_bytes())
     deadline = time.monotonic() + 3000
 
     def run(source):
@@ -254,7 +309,7 @@ def worker(directory, cache):
             check_rows(source, json.loads(target.read_bytes()))
             return
         try:
-            records = collect(source, old.get(source, []), deadline)
+            records = collect(source, old.get(source, []), deadline, old)
         except (ValueError, requests.RequestException) as exc:
             print(source, "incomplete", type(exc).__name__, flush=True)
             return

@@ -1,7 +1,7 @@
 """Process one immutable AWS snapshot in CNB. No crawler network access here."""
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
@@ -118,6 +118,11 @@ def main():
             output_tag += "-ui-" + subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], text=True).strip()
             replay = False
             run("audit_pages_payload", "--payload", BASE)
+            if os.getenv("REPROCESS_LISTINGS") == "true":
+                payload = json.loads(BASE.read_bytes())
+                payload["generated_at"] = datetime.now(timezone.utc).isoformat()
+                payload["pipeline"]["reprocessed_from"] = baseline_tag
+                BASE.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             stage(batch, origin, BASE, frontend, prior.get("zolCheckpoint"))
         elif replay:
             # A mirror may have failed after the immutable primary release was published.

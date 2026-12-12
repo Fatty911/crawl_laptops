@@ -86,6 +86,31 @@ def clean_text(value: Any) -> str:
     return text
 
 
+def clean_catalog_text(value: Any) -> str:
+    text = clean_text(value)
+    text = re.sub(r"\s*•\s*[^•,;]*?(?:是什么|查看所有[^•,;]*)", "", text)
+    return re.sub(r"\s*点击型号查看完整天梯图", "", text).strip()
+
+
+def normalize_resolution(value: Any) -> str:
+    """Keep alternate native modes; never turn '2.5K' into guessed pixels."""
+    text = clean_catalog_text(value)
+    modes = re.findall(r"(?<!\d)(\d{3,5})\s*[xX×*]\s*(\d{3,5})(?!\d)", text)
+    return " / ".join(dict.fromkeys(f"{w}×{h}" for w, h in modes)) or text
+
+
+def clean_catalog_fields(item):
+    if item.get("resolution"):
+        item["resolution"] = normalize_resolution(item["resolution"])
+    for key in ("gpu", "screen_type", "color_gamut", "storage_protocol"):
+        if item.get(key):
+            item[key] = clean_catalog_text(item[key])
+    if isinstance(item.get("ports"), list):
+        ports = (clean_catalog_text(p) for p in item["ports"])
+        item["ports"] = list(dict.fromkeys(v for v in ports if v))
+    return item
+
+
 def parse_price(value: Any) -> float | None:
     match = re.search(r"(\d[\d,]*(?:\.\d+)?)", clean_text(value))
     return float(match.group(1).replace(",", "")) if match else None
