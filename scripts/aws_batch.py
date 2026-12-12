@@ -15,6 +15,7 @@ MAX_BYTES = 12 * 1024 * 1024
 ASSET = "rankings.json"
 SITES = ("nbs.jiucai.eu.org", "nbs2.jiucai.eu.org", "nbs3.jiucai.eu.org")
 BEIJING = timezone(timedelta(hours=8))
+ENCODING = dict(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def period(now):
@@ -28,7 +29,7 @@ def digest(data):
 
 
 def atomic(path: Path, value):
-    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    data = json.dumps(value, **ENCODING)
     temporary = path.with_suffix(".tmp")
     with temporary.open("wb") as handle:
         handle.write(data.encode())
@@ -81,6 +82,10 @@ def check_batch(data, expected, cycle, commit):
         raise ValueError("missing source accounting")
     for source, rows in sources.items():
         check_rows(source, rows)
+    for source, proof in batch.get("carried", {}).items():
+        if (source not in sources or not re.fullmatch("[a-f0-9]{40}", proof["commit"])
+                or proof["sha256"] != digest(json.dumps(sources[source], **ENCODING).encode())):
+            raise ValueError("invalid earlier source capture")
     return batch
 
 
@@ -92,5 +97,7 @@ def lineage(batch, sha):
     return {
         "period": batch["period"], "producer": batch["commit"], "sha256": sha,
         "counts": {s: len(rows) for s, rows in batch["sources"].items()},
+        "sourceCommits": {s: batch.get("carried", {}).get(s, {}).get("commit", batch["commit"])
+                          for s in batch["sources"]},
         "failed": sorted(batch["failed"]),
     }

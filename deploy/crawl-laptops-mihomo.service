@@ -1,0 +1,22 @@
+[Unit]
+Description=Private rotating laptop subscription pool
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/crawl-laptops
+RuntimeDirectory=crawl-laptops-mihomo
+RuntimeDirectoryMode=0700
+LoadCredential=subscriptions:/etc/crawl-laptops/subscriptions
+UMask=0077
+ExecStartPre=/usr/bin/python3 -B -m scripts.aws_mihomo
+ExecStart=/opt/crawl-laptops-bin/mihomo -d /run/crawl-laptops-mihomo -f /run/crawl-laptops-mihomo/config.yaml
+TimeoutStartSec=12min
+RuntimeMaxSec=75min
+MemoryMax=196M
+TasksMax=32
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

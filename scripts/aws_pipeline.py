@@ -15,7 +15,8 @@ import requests
 
 from scripts.aws_batch import (ASSET, HOSTS, REPO, SITES, atomic, check_batch, digest,
                                lineage, period, tag)
-from scripts.aws_collect import PROBE
+from scripts.aws_collect import PROBE, ProxyError, check_live
+from scripts.aws_mihomo import UNIT
 from scripts.publish_github_release import GitHub
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,22 @@ RETRIES = 2
 
 
 def collect(directory, cache):
+    subprocess.run(["systemctl", "start", UNIT], timeout=750, check=True)
+    try:
+        for _ in range(30):
+            try:
+                check_live()
+                break
+            except (ProxyError, requests.RequestException):
+                time.sleep(2)
+        else:
+            raise ProxyError("fresh Mihomo pool did not become healthy")
+        isolated_worker(directory, cache)
+    finally:
+        subprocess.run(["systemctl", "stop", UNIT], timeout=45, check=True)
+
+
+def isolated_worker(directory, cache):
     # Check the same destination outside and inside the firewall. Collection gets
     # neither the dispatch credential nor the GitHub CLI profile.
     with socket.create_connection(PROBE, timeout=5):
@@ -34,7 +51,7 @@ def collect(directory, cache):
         "-p", "IPAddressDeny=any", "-p", "IPAddressAllow=localhost", "-p", "MemoryMax=768M",
         "-p", "RuntimeMaxSec=3300", "-p", "TasksMax=24", "-p", "UMask=0077",
         "-p", "ProtectHome=true", "-p", "ProtectSystem=strict", "-p", "NoNewPrivileges=true",
-        "-p", "PrivateTmp=true", "-p", "InaccessiblePaths=/etc/crawl-laptops",
+        "-p", "PrivateTmp=true", "-p", "InaccessiblePaths=/etc/crawl-laptops /run/crawl-laptops-mihomo/provider.yaml",
         "-p", "ReadWritePaths=" + str(directory), "--working-directory=" + str(ROOT),
         sys.executable, "-B", "-m", "scripts.aws_collect", str(directory), str(cache),
     ], check=True)
@@ -154,12 +171,23 @@ def tick(directory, now, commit):
     state.setdefault("started", now.isoformat())
     state.setdefault("period", cycle)
     state.setdefault("commit", commit)
-    if commit != state["commit"] or not re.fullmatch("[a-f0-9]{40}", commit):
-        raise ValueError("pending batch requires its installed revision")
+    if not re.fullmatch("[a-f0-9]{40}", commit):
+        raise ValueError("invalid installed revision")
     cycle = state["period"]
     folder = directory / cycle
     folder.mkdir(mode=0o700, exist_ok=True)
     path, cache = folder / ASSET, directory / "accepted.json"
+    if state["commit"] != commit:
+        # An isolated source can be retried after a transport fix. Never relabel
+        # already captured rows or replace a frozen/possibly dispatched batch.
+        if (path.exists() or "origin" in state or "draft" in state or "runs" in state
+                or state.get("attempts") != 1 or state.get("completed_attempt") != 1
+                or "carried" in state):
+            raise ValueError("frozen batch requires its installed revision")
+        state["carried"] = {
+            s: {"commit": state["commit"], "sha256": digest((folder / (s + ".json")).read_bytes())}
+            for s in HOSTS if (folder / (s + ".json")).exists()}
+        state["commit"] = commit
 
     def save():
         atomic(ledger, state)
@@ -191,7 +219,7 @@ def tick(directory, now, commit):
         if not sources:
             return finish("quarantined")
         atomic(path, {"schema": 1, "commit": commit, "period": cycle, "started": state["started"],
-                      "sources": sources, "failed": failed})
+                      "sources": sources, "failed": failed, "carried": state.get("carried", {})})
     data = path.read_bytes()
     sha = digest(data)
     batch = check_batch(data, sha, cycle, commit)

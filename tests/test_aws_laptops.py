@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from scripts import aws_batch as batch, aws_collect as collect, aws_pipeline as pipeline
+from scripts import aws_mihomo
 from scripts.merge_data import build_payload, meets_publish_requirements, merge_records
 from scripts.preserve_publish_baseline import preserve
 from scripts.verify_publish_superset import main as verify
@@ -57,10 +58,10 @@ def test_raw_integrity_and_minimum():
 
 
 def test_proxy_fails_closed():
-    cfg = {"mode": "rule", "mixed-port": 17890}
+    cfg = {"mode": "rule", "mixed-port": collect.MIXED_PORT}
     rules = [{"type": "Match", "proxy": "CRAWL"}]
     group = {"type": "LoadBalance", "emptyFallback": "REJECT", "all": ["a", "b"]}
-    pool = {"proxies": [{"name": n, "type": "Vless", "alive": True} for n in group["all"]]}
+    pool = {"proxies": [{"name": n, "type": "Vless", "alive": True, "history": [{"delay": 150}]} for n in group["all"]]}
     assert collect.validate_live(cfg, rules, group, pool) == 2
     for args in [(dict(cfg, mode="direct"), rules, group, pool), (cfg, [], group, pool),
                  (cfg, rules, dict(group, emptyFallback="DIRECT"), pool),
@@ -71,6 +72,54 @@ def test_proxy_fails_closed():
     with collect.session_for("https://www.jd.com/") as session:
         assert not session.trust_env and session.headers["Connection"] == "close"
         assert session.proxies == {"http": collect.PROXY, "https": collect.PROXY}
+    pool["proxies"][0]["history"] = []
+    with pytest.raises(collect.ProxyError):
+        collect.validate_live(cfg, rules, group, pool)
+
+
+def test_subscription_pool_requires_distinct_real_nodes_and_no_fallback():
+    cfg = aws_mihomo.config()
+    assert not cfg["allow-lan"] and cfg["rules"] == ["MATCH,CRAWL"]
+    assert cfg["proxy-groups"] == [{"name": "CRAWL", "type": "load-balance",
+                                    "strategy": "round-robin", "empty-fallback": "REJECT",
+                                    "use": ["crawler-nodes"]}]
+    node = dict(name="private-name", server="one.invalid", port=443, type="vless")
+    unsafe = [node, dict(node, name="copy"), dict(node, server="two.invalid", type="direct"),
+              dict(node, server="three.invalid", **{"dialer-proxy": "DIRECT"})]
+    with pytest.raises(ValueError):
+        aws_mihomo.select_nodes(unsafe)
+    chosen = aws_mihomo.select_nodes(unsafe + [dict(node, server="two.invalid", name="other")])
+    assert len(chosen) == 2
+    assert [entry["name"] for entry in chosen] == ["route1", "route2"]
+
+
+def test_distinct_producer_is_bound_to_carried_bytes():
+    data = snapshot()
+    original = json.dumps(data["sources"]["ZOL"], **batch.ENCODING).encode()
+    data["carried"] = {"ZOL": {"commit": "b" * 40, "sha256": batch.digest(original)}}
+
+    def verify_snapshot():
+        raw = json.dumps(data).encode()
+        return batch.check_batch(raw, batch.digest(raw), data["period"], COMMIT)
+
+    assert batch.lineage(verify_snapshot(), "a" * 64)["sourceCommits"]["ZOL"] == "b" * 40
+    data["sources"]["ZOL"][0]["title"] = "tampered"
+    with pytest.raises(ValueError, match="source capture"):
+        verify_snapshot()
+
+
+def test_proxy_cleanup_on_worker_failure(monkeypatch, tmp_path):
+    commands = []
+    monkeypatch.setattr(pipeline.subprocess, "run", lambda cmd, **kw: commands.append(cmd))
+    monkeypatch.setattr(pipeline, "check_live", lambda: 3)
+
+    def fail(*args):
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(pipeline, "isolated_worker", fail)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        pipeline.collect(tmp_path, tmp_path / "accepted.json")
+    assert commands == [["systemctl", op, aws_mihomo.UNIT] for op in ("start", "stop")]
 
 
 def test_incremental_refresh():

@@ -18,11 +18,11 @@ import yaml
 
 from scripts import crawl_jd as jd, crawl_pconline as pc, crawl_zol as zol
 from scripts.aws_batch import BACKFILL, HOSTS, MAX_ROWS, MIN_ROWS, atomic, check_rows, valid_link
+from scripts.aws_mihomo import CONTROLLER, MIXED_PORT, POOL, PROVIDER, UNIT, TYPES, config
 from scripts.crawler_utils import get_html, make_session
 
-PROXY = "http://127.0.0.1:17890"
-CONTROL = "http://127.0.0.1:19090"
-PROVIDER = "crawler-nodes"
+PROXY = f"http://127.0.0.1:{MIXED_PORT}"
+CONTROL = "http://" + CONTROLLER
 PROBE = ("1.1.1.1", 443)
 SOURCES = {"JD": (jd, 4, "https://www.jd.com/"), "ZOL": (zol, 3, zol.RANKING_REFERER),
            "PConline": (pc, 5, pc.BASE_URL + "/notebook/")}
@@ -34,7 +34,7 @@ class ProxyError(RuntimeError):
 
 def check_strategy():
     pid = int(subprocess.check_output(
-        ["systemctl", "show", "crawl-cars-mihomo.service", "-p", "MainPID", "--value"], timeout=5))
+        ["systemctl", "show", UNIT, "-p", "MainPID", "--value"], timeout=5))
     args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
     flags = [i for i, arg in enumerate(args) if arg in (b"-f", b"--config")]
     if len(flags) != 1:
@@ -48,26 +48,22 @@ def check_strategy():
         cfg = yaml.safe_load(path.read_bytes())
     except yaml.YAMLError:
         raise ProxyError("unreadable Mihomo configuration") from None
-    groups = [g for g in cfg["proxy-groups"] if g.get("name") == "CRAWL"]
-    if (cfg.get("mode") != "rule" or cfg.get("mixed-port") != 17890
-            or cfg.get("external-controller") != "127.0.0.1:19090"
-            or cfg.get("rules") != ["MATCH,CRAWL"] or len(groups) != 1
-            or groups[0].get("type") != "load-balance" or groups[0].get("use") != [PROVIDER]
-            or groups[0].get("strategy") != "round-robin" or groups[0].get("empty-fallback") != "REJECT"
-            or groups[0].get("proxies") or cfg["proxy-providers"][PROVIDER].get("type") != "http"):
+    if path != POOL / "config.yaml" or cfg != config():
         raise ProxyError("required subscription round-robin strategy absent")
 
 
 def validate_live(config, rules, group, provider):
     members = set(group.get("all", []))
     nodes = {n["name"]: n for n in provider["proxies"]}
-    healthy = sum(nodes[name].get("alive") is True for name in members if name in nodes)
-    if (config.get("mode") != "rule" or config.get("mixed-port") != 17890
+    healthy = sum(node.get("alive") is True and bool(node.get("history"))
+                  and node["history"][-1].get("delay", 0) > 0
+                  for name, node in nodes.items() if name in members)
+    if (config.get("mode") != "rule" or config.get("mixed-port") != MIXED_PORT
             or [(r["type"], r["proxy"]) for r in rules] != [("Match", "CRAWL")]
             or group.get("type") != "LoadBalance" or group.get("emptyFallback") != "REJECT"
             or not members <= nodes.keys() or healthy < 2
             or members & {"DIRECT", "GLOBAL", "COMPATIBLE", "PASS", "REJECT"}
-            or any(nodes[name]["type"].lower() in {"direct", "compatible", "pass", "reject", "selector"}
+            or any(nodes[name]["type"].lower() not in TYPES | {"shadowsocks", "shadowsocksr"}
                    for name in members)):
         raise ProxyError("no verified rotating subscription pool")
     return healthy
@@ -152,24 +148,25 @@ def discovery(cards, path=Path("crawl_state/zol/items.jsonl")):
     return targets[:BACKFILL]
 
 
-def zol_details(cards, previous, deadline):
+def parallel_details(source, cards, previous, deadline):
     # Bound parallelism and keep one independent HTTP session per worker.
     targets = list(cards.values())
-    if not previous:
+    module, _, referer = SOURCES[source]
+    if source == "ZOL" and not previous:
         targets.extend(discovery(cards))
 
     def fetch(chunk):
         result = []
-        with session_for(zol.RANKING_REFERER) as session:
+        with session_for(referer) as session:
             for index, card in enumerate(chunk):
                 if time.monotonic() >= deadline:
                     break
                 if index % 10 == 0:
-                    print("ZOL", index, "/", len(chunk), "healthy", check_live(), flush=True)
+                    print(source, index, "/", len(chunk), "healthy", check_live(), flush=True)
                 now = datetime.now(timezone.utc)
                 row = reuse(card, previous.get(card["source_product_id"]), now)
                 if row is None:
-                    row = zol.enrich_item(session, card, 0.5)
+                    row = module.enrich_item(session, card, 0.5)
                     row["fetched_at"] = now.isoformat()
                 if "discovery_rank" in card:
                     # Archived hints must resolve to their actual current parameter page.
@@ -181,11 +178,12 @@ def zol_details(cards, previous, deadline):
                 result.append(row)
         return result
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        records = [r for chunk in pool.map(fetch, (targets[i::4] for i in range(4))) for r in chunk]
+    workers = 4 if source == "ZOL" else 2
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        records = [r for chunk in pool.map(fetch, (targets[i::workers] for i in range(workers))) for r in chunk]
     records.sort(key=lambda row: row["source_rank"])
-    check_rows("ZOL", records)
-    print("ZOL", len(records), "snapshot rows", flush=True)
+    check_rows(source, records)
+    print(source, len(records), "snapshot rows", flush=True)
     return records
 
 
@@ -212,8 +210,8 @@ def collect(source, old, deadline):
             if len(cards) >= MAX_ROWS:
                 break
         check_rows(source, list(cards.values()))
-        if source == "ZOL":
-            return zol_details(cards, previous, deadline)
+        if module != jd:
+            return parallel_details(source, cards, previous, deadline)
         records, hits, jd_misses = [], 0, 0
         for key, card in cards.items():
             if len(records) % 10 == 0:
@@ -223,15 +221,14 @@ def collect(source, old, deadline):
             now = datetime.now(timezone.utc)
             row = reuse(card, previous.get(key), now)
             if row is None:
-                if module == jd and jd_misses >= 3:
+                if jd_misses >= 3:
                     row = {**card, **jd.title_spec_fields(card["title"]), "crawl_warning": "ranking_only"}
                 else:
                     row = module.enrich_item(session, card, 0.45)
-                    if module == jd:
-                        warning = row.get("crawl_warning")
-                        jd_misses = jd_misses + 1 if warning else 0
-                        if warning == "detail_risk_verification":
-                            jd_misses = 3
+                    warning = row.get("crawl_warning")
+                    jd_misses = jd_misses + 1 if warning else 0
+                    if warning == "detail_risk_verification":
+                        jd_misses = 3
                 row["fetched_at"] = now.isoformat()
                 if row.get("spec_url") and not valid_link(source, row["spec_url"]):
                     row.pop("spec_url")

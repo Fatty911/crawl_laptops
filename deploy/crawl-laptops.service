@@ -1,8 +1,7 @@
 [Unit]
 Description=AWS laptop snapshot and CNB delivery
-After=network-online.target crawl-cars-mihomo.service
+After=network-online.target
 Wants=network-online.target
-Requires=crawl-cars-mihomo.service
 
 [Service]
 Type=oneshot

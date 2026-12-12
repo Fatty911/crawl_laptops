@@ -25,7 +25,7 @@ notebook/barebone 类，且标题或参数还要证明是笔记本、游戏本�
 
 北京时间每月 1 日、16 日 02:30，由 AWS 的 `crawl-laptops.timer` 启动采集。每半小时的状态检查只恢复未完成批次，已验收周期不再采集。关机错过时只补最近一期。旧版 CNB 定时抓取和 AWS 全流程 cron 停用。
 
-1. `scripts.aws_collect` 在只允许回环出口的临时单元内运行。使用现有 Mihomo 的 CRAWL 订阅池，每次请求关闭连接，下一条连接按 round-robin 轮换。规则不符、少于两个健康节点或无法证明直连被阻断时停止。
+1. 每次采集前，独立的 Mihomo 服务刷新机场订阅，从不同服务器端口选取最多 48 个节点做健康检查。`scripts.aws_collect` 在只允许回环出口的临时单元内运行，每次请求关闭连接，下一条连接按 round-robin 轮换。规则不符、少于两个实测健康节点或无法证明直连被阻断时停止。采集结束后关闭该服务并清理临时节点文件。
 2. 每源重新扫描榜单，最多 120 条。只复用上期已验收、来源、商品编号、标题和链接均一致且未满 31 天的成功详情。首次还从已记录的 ZOL 目录中选最多 600 个未覆盖链接查参数，历史价格不沿用。单源不足 50 条失败，其他合格来源可以继续，所有来源失败则隔离。
 3. `scripts.aws_pipeline` 把原始 JSON 写入未发布的 GitHub Release 草稿。CNB 的 `api_trigger` 按草稿 ID、生产提交、半月周期和 SHA-256 接收，首轮还校验并重放进度重置前的 ZOL 详情存档。运行数据、代理配置和凭据均不随代码提交。
 4. CNB 独立完成合并、基线保留、资格审计和发布。以最近完整的不可变 Release 为准，禁止丢失合格身份、减少总行数或丢失来源。GitHub Actions 部署指定 Release，Cloudflare 和 Codeberg 使用同一站点文件。
@@ -33,9 +33,10 @@ notebook/barebone 类，且标题或参数还要证明是笔记本、游戏本�
 
 ### 运行维护
 
-- AWS 使用仓库 `deploy/` 中的两个 systemd 单元。将已审查提交的 `scripts/`、`config/`、`crawl_state/zol/items.jsonl` 部署到 `/opt/crawl-laptops`，将 GitHub 完整提交号写到同目录的 `REVISION`。GitHub 与 CNB 的 main 必须有相同的 Git 树，分别固定生产与处理提交。运行机需 Python、requirements.txt 中的库、gh 和独立的采集 Mihomo 服务。
+- AWS 使用仓库 `deploy/` 中的三个 systemd 单元。将已审查提交的 `scripts/`、`config/`、`crawl_state/zol/items.jsonl` 部署到 `/opt/crawl-laptops`，将 GitHub 完整提交号写到同目录的 `REVISION`。GitHub 与 CNB 的 main 必须有相同的 Git 树，分别固定生产与处理提交。运行机需 Python、requirements.txt 中的库、gh 和 `/opt/crawl-laptops-bin/mihomo`。将订阅配置放在权限为 0600 的 `/etc/crawl-laptops/subscriptions`，只让代理服务通过 systemd 读取。只启用 timer。
 - 仅调度进程使用主机的 gh 配置和 `/etc/crawl-laptops/dispatch.env` 中的 CNB_BUILD_TOKEN。该文件权限 0600。CNB 继续从现有私有环境读取发布凭据。禁止把凭据写进命令行、源码、日志或批次。
 - 使用 `systemctl status crawl-laptops.timer`、`journalctl -u crawl-laptops.service` 和 `/var/lib/crawl-laptops/state.json` 核对阶段。按周期保存原始快照和回执。处理失败先核对已登记构建与三站清单，保留原始批次和上期缓存。
+- 分源补采允许在首次采集结束、整批尚未封存时切换已审核版本。已完成的源保留原始提交和文件摘要，接收端逐源复核。进入上传阶段后，未完成批次必须沿用原版本。
 - 旧版 GitHub 抓取、自动修复工作流维持禁用。代码推送由 CNB 运行测试，GitHub 校验 Markdown 隐私。
 
 ## 仓库结构
