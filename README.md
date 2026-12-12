@@ -33,11 +33,19 @@ notebook/barebone 类，且标题或参数还要证明是笔记本、游戏本�
 6. Vercel 项目 crawl-laptops-jiucai 从已发布的 verified-site.zip 提供第三站，入口在 vercel/api/site.py。仅开放站点文件，校验数据摘要后缓存 45 秒。
 7. 页面按北京时间显示最后一条原始观察的时间、合并生成时间和前端文件最后提交时间。缺价时只沿用链接和标题一致的 2026 年 8 月 ZOL 历史报价，并单独标注。无报价的记录不参加价格区间筛选。
 
+### 短期多源补采
+
+2026 年 12 月 13–15 日和 17–20 日，北京时间每天 10:30 由 `crawl-laptops-gap.timer` 唤起同一服务。每个补采日最多一个批次，原半月任务优先。错过时利用已有白天检查恢复，15:30 后不再启动新采集。日期用尽自动停止，无跨年重复。只启用这两个 timer，服务共用同一把锁、独立 Mihomo 和回环出口限制。
+
+补采按天轮换榜单页段，用已核对摘要的线上配置选择缺少来源的机型，优先查单来源配置。每源保留 50 至 120 条真实榜单观察，只对候选请求详情。CNB 只给基线中唯一匹配的配置增加链接，不新增机型，不修改准入证据。只有榜单、详情失败、硬件冲突或多义匹配都不计入增量。半月缓存和进度不随补采推进。
+
+在 `/var/lib/crawl-laptops/gaps/YYYYMMDD/receipt.json` 查看结果。三站验收后 `coverage` 记录补采前后多源配置数和各来源新增链接数。无候选时记录 `no_candidates`，不发布空批次。
+
 ### 运行维护
 
 PConline 优先读取本商品的参数页报价，其次使用同一商品卡片内的报价。人工复核的页面事实保存在 `config/verified_listings.json`，包括原页标题、网址、核对时间和参数页摘要。只允许给已通过准入的配置补充证据。同链接须核对标题，跨来源补链还须唯一匹配机型、CPU、内存、硬盘和显卡。已下市、暂无报价、区间价以及其他商品的推荐价不能充当单品报价。
 
-- AWS 使用仓库 `deploy/` 中的三个 systemd 单元。将已审查提交的 `scripts/`、`config/`、`crawl_state/zol/items.jsonl` 部署到 `/opt/crawl-laptops`，将 GitHub 完整提交号写到同目录的 `REVISION`。GitHub 与 CNB 的 main 必须有相同的 Git 树，分别固定生产与处理提交。运行机需 Python、requirements.txt 中的库、gh 和 `/opt/crawl-laptops-bin/mihomo`。将订阅配置放在权限为 0600 的 `/etc/crawl-laptops/subscriptions`，只让代理服务通过 systemd 读取。只启用 timer。
+- AWS 使用仓库 `deploy/` 中的 systemd 单元。将已审查提交的 `scripts/`、`config/`、`crawl_state/zol/items.jsonl` 部署到 `/opt/crawl-laptops`，将 GitHub 完整提交号写到同目录的 `REVISION`。GitHub 与 CNB 的 main 必须有相同的 Git 树，分别固定生产与处理提交。运行机需 Python、requirements.txt 中的库、gh 和 `/opt/crawl-laptops-bin/mihomo`。将订阅配置放在权限为 0600 的 `/etc/crawl-laptops/subscriptions`，只让代理服务通过 systemd 读取。只启用 timer。
 - 仅调度进程使用主机的 gh 配置和 `/etc/crawl-laptops/dispatch.env` 中的 CNB_BUILD_TOKEN。该文件权限 0600。CNB 继续从现有私有环境读取发布凭据。禁止把凭据写进命令行、源码、日志或批次。
 - 使用 `systemctl status crawl-laptops.timer`、`journalctl -u crawl-laptops.service` 和 `/var/lib/crawl-laptops/state.json` 核对阶段。按周期保存原始快照和回执。处理失败先核对已登记构建与三站清单，保留原始批次和上期缓存。
 - 分源补采允许在首次采集结束、整批尚未封存时切换已审核版本。已完成的源保留原始提交和文件摘要，接收端逐源复核。进入上传阶段后，未完成批次必须沿用原版本。

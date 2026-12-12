@@ -13,8 +13,8 @@ import time
 
 import requests
 
-from scripts.aws_batch import (ASSET, BEIJING, HOSTS, REPO, SITES, atomic, check_batch, digest,
-                               lineage, period, tag)
+from scripts.aws_batch import (ASSET, BEIJING, GAP_DAYS, HOSTS, REPO, SITES, atomic, check_batch, digest,
+                               check_rows, lineage, period, tag)
 from scripts.aws_collect import PROBE, ProxyError, check_live
 from scripts.aws_mihomo import UNIT
 from scripts.publish_github_release import GitHub
@@ -28,8 +28,12 @@ RETRIES = 2
 def freeze_peer_targets(directory):
     """Fetch only the verified Pages catalogue for scheduling, never for raw records."""
     target = directory / "peer-targets.json"
-    if target.exists():
-        return
+    binding = directory / "target-digest.json"
+    if target.exists() and binding.exists():
+        proof = json.loads(binding.read_bytes())
+        if digest(target.read_bytes()) != proof["items"]:
+            raise ValueError("changed planning snapshot")
+        return proof["payload"]
     release = github_api().request("GET", "/releases/latest")
     if release.get("draft") or not release["tag_name"].startswith("cnb-data-"):
         raise ValueError("unverified planning baseline")
@@ -42,14 +46,16 @@ def freeze_peer_targets(directory):
             items = result.json()["items"]
             if len(items) >= 50:
                 atomic(target, items)
-                return
+                sha = digest(result.content)
+                atomic(binding, {"items": digest(target.read_bytes()), "payload": sha})
+                return sha
         except requests.RequestException:
             continue
     raise ValueError("no matching published target snapshot")
 
 
-def collect(directory, cache):
-    if cache.exists():
+def collect(directory, cache, *, gap=False):
+    if not gap and cache.exists():
         try:
             freeze_peer_targets(directory)
         except (ValueError, OSError, subprocess.SubprocessError, KeyError):
@@ -64,12 +70,12 @@ def collect(directory, cache):
                 time.sleep(2)
         else:
             raise ProxyError("fresh Mihomo pool did not become healthy")
-        isolated_worker(directory, cache)
+        isolated_worker(directory, cache, *([directory.name] if gap else []))
     finally:
         subprocess.run(["systemctl", "stop", UNIT], timeout=45, check=True)
 
 
-def isolated_worker(directory, cache):
+def isolated_worker(directory, cache, *gap_day):
     # Check the same destination outside and inside the firewall. Collection gets
     # neither the dispatch credential nor the GitHub CLI profile.
     with socket.create_connection(PROBE, timeout=5):
@@ -82,7 +88,7 @@ def isolated_worker(directory, cache):
         "-p", "PrivateTmp=true",
         "-p", "InaccessiblePaths=/etc/crawl-laptops /run/crawl-laptops-mihomo/provider.yaml -/run/credentials",
         "-p", "ReadWritePaths=" + str(directory), "--working-directory=" + str(ROOT),
-        sys.executable, "-B", "-m", "scripts.aws_collect", str(directory), str(cache),
+        sys.executable, "-B", "-m", "scripts.aws_collect", str(directory), str(cache), *gap_day,
     ], check=True)
 
 
@@ -217,16 +223,26 @@ def readback(origin, sites=SITES):
         if (digest(data) != manifest["latestSha256"] or len(json.loads(data)["items"]) != manifest["rowCount"]
                 or manifest["rowCount"] < 50):
             raise ValueError(f"{site} payload mismatch")
+    if origin.get("kind") == "gap":
+        payload = json.loads(data)
+        stats = payload["pipeline"]["gap"]
+        count = sum(len(item["atomic_source_names"]) >= 2 for item in payload["items"])
+        if (stats["period"] != origin["period"] or stats["multi_after"] != count
+                or stats["multi_before"] > count or stats["total"] != len(payload["items"])):
+            raise ValueError("inconsistent live gap coverage")
+        return stats
 
 
-def tick(directory, now, commit):
+def tick(directory, now, commit, *, gap=False):
     local = now.astimezone(BEIJING)
     if not (10, 30) <= (local.hour, local.minute) < (17, 0):
         return "outside Beijing daytime"
     ledger = directory / "state.json"
     state = json.loads(ledger.read_bytes()) if ledger.exists() else {}
-    cycle = period(now)
-    if state.get("phase") in {"accepted", "quarantined"}:
+    cycle = local.strftime("%Y%m%d") if gap else period(now)
+    if gap and (cycle not in GAP_DAYS or directory.name != cycle):
+        return "outside gap campaign"
+    if state.get("phase") in {"accepted", "quarantined", "no_candidates"}:
         if state.get("failures", 0) >= 2:
             raise RuntimeError("two failed batches, circuit open")
         if cycle <= state["period"]:
@@ -238,9 +254,10 @@ def tick(directory, now, commit):
     if not re.fullmatch("[a-f0-9]{40}", commit):
         raise ValueError("invalid installed revision")
     cycle = state["period"]
-    folder = directory / cycle
+    folder = directory if gap else directory / cycle
     folder.mkdir(mode=0o700, exist_ok=True)
-    path, cache = folder / ASSET, directory / "accepted.json"
+    path = folder / ASSET
+    cache = (directory.parent.parent if gap else directory) / "accepted.json"
     # A frozen batch can only be reconciled against its original dispatch,
     # captured bytes and published Release, never rebound to a newer commit.
     reconcile = state.get("runs") and state["runs"][-1].get("failed") and path.exists()
@@ -268,12 +285,21 @@ def tick(directory, now, commit):
         return phase
 
     if not path.exists():
+        if gap and (local.hour, local.minute) > (15, 30):
+            return "gap collection closed"
         if shutil.disk_usage(directory).free < 256 * 1024 * 1024:
             raise RuntimeError("low free space")
         if state.get("attempts", 0) < 2:
             state["attempts"] = state.get("attempts", 0) + 1
             save()
-            collect(folder, cache)
+            if gap:
+                baseline = freeze_peer_targets(folder)
+                if state.setdefault("baseline_sha256", baseline) != baseline:
+                    raise ValueError("gap baseline changed between attempts")
+                save()
+                collect(folder, cache, gap=True)
+            else:
+                collect(folder, cache)
             state["completed_attempt"] = state["attempts"]
             save()
         if state.get("completed_attempt") != state["attempts"]:
@@ -285,7 +311,16 @@ def tick(directory, now, commit):
             return "retry"
         if not sources:
             return finish("quarantined")
+        if gap:
+            state["detail_targets"] = {s: sum(r.get("gap_target") is True for r in rows)
+                                       for s, rows in sources.items()}
+            state["incomplete"] = sorted(failed)
+            for source, rows in sources.items():
+                check_rows(source, rows)
+            if not any(state["detail_targets"].values()):
+                return finish("no_candidates")
         atomic(path, {"schema": 1, "commit": commit, "period": cycle, "started": state["started"],
+                      **({"kind": "gap", "baseline_sha256": state["baseline_sha256"]} if gap else {}),
                       "sources": sources, "failed": failed, "carried": state.get("carried", {})})
     data = path.read_bytes()
     sha = digest(data)
@@ -315,7 +350,10 @@ def tick(directory, now, commit):
     for _ in range(90):
         phase = "verify" if state.get("reconciled_primary_from") else processing(state, save)
         if phase == "verify":
-            readback(origin)
+            stats = readback(origin)
+            if gap:
+                state["coverage"] = stats
+                return finish("accepted")
             previous = json.loads(cache.read_bytes()) if cache.exists() else {}
             atomic(cache, {**previous, **batch["sources"]})
             state["failures"] = 0
@@ -328,6 +366,22 @@ def tick(directory, now, commit):
     return "pending"
 
 
+def scheduled_tick(directory, now, commit):
+    """Reserve the semi-monthly cursor. A gap day has a separate immutable snapshot."""
+    ledger = directory / "state.json"
+    before = json.loads(ledger.read_bytes()) if ledger.exists() else {}
+    result = tick(directory, now, commit)
+    day = now.astimezone(BEIJING).strftime("%Y%m%d")
+    if result != "accepted" or day not in GAP_DAYS:
+        return result
+    # Never start another job in the same invocation that finished an increment.
+    if before.get("phase") != "accepted" or before.get("period") != period(now):
+        return result
+    folder = directory / "gaps" / day
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return tick(folder, now, commit, gap=True)
+
+
 def main():
     import fcntl
 
@@ -335,7 +389,7 @@ def main():
         raise RuntimeError("AWS host required")
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        result = tick(STATE, datetime.now(timezone.utc), (ROOT / "REVISION").read_text().strip())
+        result = scheduled_tick(STATE, datetime.now(timezone.utc), (ROOT / "REVISION").read_text().strip())
         print("laptop batch", result)
         return 1 if result == "quarantined" else 0
 

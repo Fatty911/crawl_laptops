@@ -13,6 +13,8 @@ import urllib.request
 
 from scripts.aws_batch import ASSET, HOSTS, MAX_BYTES, REPO, check_batch, check_rows, digest, lineage, tag
 from scripts.download_verified_release import download_assets, select_release
+from scripts.catalog_evidence import apply_listing_facts
+from scripts.gap_evidence import attach_links
 from scripts.publish_github_release import GitHub
 
 BASE = Path("baseline/laptops-latest.json")
@@ -97,6 +99,23 @@ def process(batch, origin, directory, frontend, history=()):
     stage(batch, origin, output, frontend, HISTORY if history else None)
 
 
+def process_gap(batch, origin, directory, frontend, prior):
+    if digest(BASE.read_bytes()) != batch["baseline_sha256"]:
+        raise ValueError("published baseline changed since gap planning")
+    output = directory / "linked.json"
+    payload = json.loads(BASE.read_bytes())
+    # Apply the same reviewed facts as the Pages renderer before counting
+    # coverage. A restored curated link must not be credited to this crawl.
+    apply_listing_facts(payload)
+    stats = attach_links(payload, batch)
+    print("verified gap coverage", json.dumps(stats), flush=True)
+    payload["generated_at"] = datetime.now(timezone.utc).isoformat()
+    output.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    run("verify_publish_superset", "--baseline", BASE, "--candidate", output)
+    run("audit_pages_payload", "--payload", output, "--baseline", BASE)
+    stage(batch, origin, output, frontend, prior.get("zolCheckpoint"))
+
+
 def main():
     token = os.getenv("GITHUB_PAT") or os.getenv("GH_TOKEN") or os.environ["GITHUB_TOKEN"]
     api = GitHub(REPO, token)
@@ -130,7 +149,10 @@ def main():
         else:
             if previous.get("period", "") >= origin["period"]:
                 raise ValueError("refusing stale or conflicting period")
-            process(batch, origin, directory, frontend, archived_zol() if not previous else ())
+            if batch.get("kind") == "gap":
+                process_gap(batch, origin, directory, frontend, prior)
+            else:
+                process(batch, origin, directory, frontend, archived_zol() if not previous else ())
         if select_release(api, allow_legacy=False)["tag_name"] != baseline_tag:
             raise ValueError("baseline changed during processing")
         if replay:

@@ -17,10 +17,11 @@ import requests
 import yaml
 
 from scripts import crawl_jd as jd, crawl_pconline as pc, crawl_zol as zol
-from scripts.aws_batch import BACKFILL, HOSTS, MAX_ROWS, MIN_ROWS, atomic, check_rows, valid_link
+from scripts.aws_batch import BACKFILL, BEIJING, GAP_DAYS, HOSTS, MAX_ROWS, MIN_ROWS, atomic, check_rows, valid_link
 from scripts.aws_mihomo import CONTROLLER, MIXED_PORT, POOL, PROVIDER, UNIT, TYPES, config
 from scripts.crawler_utils import get_html, make_session
-from scripts.merge_data import build_identity_key, canonical_cpu_identity, compatible_sku
+from scripts.merge_data import (build_identity_key, canonical_cpu_identity, canonical_model_family,
+                                compatible_sku, normalize_brand)
 
 PROXY = f"http://127.0.0.1:{MIXED_PORT}"
 CONTROL = "http://" + CONTROLLER
@@ -153,11 +154,11 @@ def discovery(cards, path=Path("crawl_state/zol/items.jsonl")):
     return targets[:BACKFILL]
 
 
-def parallel_details(source, cards, previous, deadline):
+def parallel_details(source, cards, previous, deadline, *, gap=False):
     # Bound parallelism and keep one independent HTTP session per worker.
     targets = list(cards.values())
     module, _, referer = SOURCES[source]
-    if source == "ZOL" and not previous:
+    if source == "ZOL" and not previous and not gap:
         targets.extend(discovery(cards))
 
     def fetch(chunk):
@@ -187,7 +188,8 @@ def parallel_details(source, cards, previous, deadline):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         records = [r for chunk in pool.map(fetch, (targets[i::workers] for i in range(workers))) for r in chunk]
     records.sort(key=lambda row: row["source_rank"])
-    check_rows(source, records)
+    if not gap:
+        check_rows(source, records)
     print(source, len(records), "snapshot rows", flush=True)
     return records
 
@@ -198,48 +200,87 @@ NON_NOTEBOOK = re.compile(
 )
 
 
-def choose_ranked(source, cards, peers):
+def choose_ranked(source, cards, peers, *, gap=False):
     """Keep the head of the native ranking, reserve 30 slots for peer candidates.
 
     A scheduling match never grants a source link or product eligibility.
     """
     ranked = sorted(cards.values(), key=lambda r: r["source_rank"])
-    if len(ranked) <= MAX_ROWS:
+    if not gap and len(ranked) <= MAX_ROWS:
         return ranked
     index = {}
     missing = set()
+    families = {}
+    linked = set()
+
+    def family(r):
+        return normalize_brand(r.get("brand"), r.get("title", "")), canonical_model_family(r)
+
     for name, rows in peers.items():
         if name == "published":
             for row in rows:
+                linked.add(row.get("source_urls", {}).get(source))
                 if source not in row["atomic_source_names"]:
                     key = build_identity_key(row)
                     missing.add(key)
                     index.setdefault(key, []).append(row)
+                    if gap:
+                        families.setdefault(family(row), []).append(row)
+            continue
+        if gap:
             continue
         if name != source:
             for row in rows:
                 if row.get("title") and row.get("source") == name:
                     index.setdefault(build_identity_key(row), []).append(row)
-    head = ranked[:MAX_ROWS - 30]
+    head = [] if gap else ranked[:MAX_ROWS - 30]
     hints = {"ZOL": zol.title_spec_fields, "PConline": pc.title_fields, "JD": jd.title_spec_fields}
     tail = ranked[len(head):]
     def priority(row):
+        if gap and row["source_url"] in linked:
+            return (4, row["source_rank"], row["source_rank"])
         probe = {**row, **hints[source](row["title"])}
         cpu = canonical_cpu_identity(probe)
         key = build_identity_key(probe)
         overlap = re.search(r"\d{3,5}h[xsk]?$", cpu) and any(
             compatible_sku(probe, other) for other in index.get(key, []))
+        if gap:
+            targets = [item for item in index.get(key, []) if overlap and item.get("source_urls")
+                       and source not in item["atomic_source_names"] and compatible_sku(probe, item)]
+            if targets:
+                single = any(len(t["atomic_source_names"]) == 1 for t in targets)
+                rank = min(t.get("source_rank") or 10**9 for t in targets)
+                return (0 if single else 1, min(rank, row["source_rank"]), row["source_rank"])
+            # A title may omit CPU digits. Inspect the native detail page for a
+            # plausible peer, but CNB still requires the full variant identity.
+            if any(compatible_sku(probe, item) for item in families.get(family(probe), [])):
+                return (2, row["source_rank"], row["source_rank"])
+            return (3, row["source_rank"], row["source_rank"])
         return (0 if overlap and key in missing else 1 if overlap else 2, row["source_rank"])
     chosen = sorted(tail, key=priority)[:MAX_ROWS - len(head)]
+    if gap:
+        # Only spend detail requests on potential matches. Keep the genuine
+        # ranking observations separate from evidence usable for publication.
+        return [dict(row, gap_target=priority(row)[0] < 3) for row in chosen]
     return head + sorted(chosen, key=lambda r: r["source_rank"])
 
 
-def collect(source, old, deadline, peers=None):
+def gap_pages(source, day):
+    """Rotate deeper ranking segments; the first page supplies the pagination referer."""
+    width = SOURCES[source][1]
+    start = 2 + GAP_DAYS.index(day) * width
+    return [1, *range(start, start + width)]
+
+
+def collect(source, old, deadline, peers=None, gap_day=None):
     module, pages, referer = SOURCES[source]
     previous = {row["source_product_id"]: row for row in old}
     cards = {}
     with session_for(referer) as session:
-        for page in range(1, pages + 1):
+        scan = gap_pages(source, gap_day) if gap_day else range(1, pages + 1)
+        for page in scan:
+            if time.monotonic() >= deadline:
+                break
             check_live()
             try:
                 rows = ranking(source, page, session)
@@ -258,12 +299,21 @@ def collect(source, old, deadline, peers=None):
                     cards.setdefault(row["source_product_id"], row)
             if time.monotonic() >= deadline:
                 break
-        selected = choose_ranked(source, cards, peers or {})
+        selected = choose_ranked(source, cards, peers or {}, gap=bool(gap_day))
         print(source, "ranked", len(cards), "selected", len(selected), flush=True)
         cards = {r["source_product_id"]: r for r in selected}
         check_rows(source, list(cards.values()))
+        observed = []
+        if gap_day:
+            stamp = datetime.now(timezone.utc).isoformat()
+            observed = [dict(r, fetched_at=stamp, crawl_warning="ranking_only") for r in selected
+                        if not r["gap_target"]]
+            cards = {k: row for k, row in cards.items() if row["gap_target"]}
+            previous = {}
+            print(source, "gap detail targets", len(cards), flush=True)
         if module != jd:
-            return parallel_details(source, cards, previous, deadline)
+            details = parallel_details(source, cards, previous, deadline, gap=bool(gap_day))
+            return details + observed
         records, hits, jd_misses = [], 0, 0
         for key, card in cards.items():
             if len(records) % 10 == 0:
@@ -287,13 +337,14 @@ def collect(source, old, deadline, peers=None):
             else:
                 hits += 1
             records.append(row)
+    records.extend(observed)
     check_rows(source, records)
     print(source, "rows", len(records), "reused", hits, "warnings",
           sum(bool(r.get("crawl_warning")) for r in records), flush=True)
     return records
 
 
-def worker(directory, cache):
+def worker(directory, cache, gap_day=None):
     check_isolation()
     check_strategy()
     print("Mihomo ready, healthy nodes", check_live(), flush=True)
@@ -301,6 +352,11 @@ def worker(directory, cache):
     targets = directory / "peer-targets.json"
     if targets.exists():
         old["published"] = json.loads(targets.read_bytes())
+    if gap_day:
+        now = datetime.now(BEIJING)
+        if (gap_day not in GAP_DAYS or gap_day != now.strftime("%Y%m%d")
+                or not (10, 30) <= (now.hour, now.minute) < (16, 0) or not old.get("published")):
+            raise ValueError("invalid gap worker window or target snapshot")
     deadline = time.monotonic() + 3000
 
     def run(source):
@@ -309,7 +365,8 @@ def worker(directory, cache):
             check_rows(source, json.loads(target.read_bytes()))
             return
         try:
-            records = collect(source, old.get(source, []), deadline, old)
+            records = collect(source, old.get(source, []), deadline, old, gap_day)
+            check_rows(source, records)
         except (ValueError, requests.RequestException) as exc:
             print(source, "incomplete", type(exc).__name__, flush=True)
             return
@@ -321,4 +378,4 @@ def worker(directory, cache):
 
 
 if __name__ == "__main__":
-    worker(Path(sys.argv[1]), Path(sys.argv[2]))
+    worker(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])

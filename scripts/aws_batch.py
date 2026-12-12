@@ -15,6 +15,7 @@ MAX_BYTES = 12 * 1024 * 1024
 ASSET = "rankings.json"
 SITES = ("nbs.jiucai.eu.org", "nbs2.jiucai.eu.org", "nbs3.jiucai.eu.org")
 BEIJING = timezone(timedelta(hours=8))
+GAP_DAYS = ("20261213", "20261214", "20261215", "20261217", "20261218", "20261219", "20261220")
 ENCODING = dict(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
@@ -71,10 +72,19 @@ def check_batch(data, expected, cycle, commit):
     if len(data) > MAX_BYTES or digest(data) != expected:
         raise ValueError("raw batch size or digest mismatch")
     batch = json.loads(data)
+    started = datetime.fromisoformat(batch["started"])
+    if started.tzinfo is None:
+        raise ValueError("missing batch timezone")
+    if batch.get("kind") == "gap":
+        local = started.astimezone(BEIJING)
+        if (cycle not in GAP_DAYS or cycle != local.strftime("%Y%m%d")
+                or not (10, 30) <= (local.hour, local.minute) < (15, 31)
+                or not re.fullmatch("[a-f0-9]{64}", batch.get("baseline_sha256", ""))):
+            raise ValueError("invalid daily gap window or baseline")
+    elif batch.get("kind", "increment") != "increment" or period(started) != cycle:
+        raise ValueError("unexpected increment period")
     if (batch.get("schema") != 1 or not re.fullmatch(r"[0-9a-f]{40}", commit)
-            or batch.get("commit") != commit or batch.get("period") != cycle
-            or not re.fullmatch(r"\d{6}(01|16)", cycle)
-            or period(datetime.fromisoformat(batch["started"])) != cycle):
+            or batch.get("commit") != commit or batch.get("period") != cycle):
         raise ValueError("unexpected batch period or producer")
     sources, failed = batch["sources"], batch["failed"]
     if (not sources or not isinstance(sources, dict) or not isinstance(failed, dict)
@@ -82,6 +92,8 @@ def check_batch(data, expected, cycle, commit):
         raise ValueError("missing source accounting")
     for source, rows in sources.items():
         check_rows(source, rows)
+        if batch.get("kind") == "gap" and len(rows) > MAX_ROWS:
+            raise ValueError("gap source exceeds daily budget")
     for source, proof in batch.get("carried", {}).items():
         if (source not in sources or not re.fullmatch("[a-f0-9]{40}", proof["commit"])
                 or proof["sha256"] != digest(json.dumps(sources[source], **ENCODING).encode())):
@@ -95,6 +107,8 @@ def tag(cycle, sha):
 
 def lineage(batch, sha):
     return {
+        **({"kind": "gap", "baselineSha256": batch["baseline_sha256"]}
+           if batch.get("kind") == "gap" else {}),
         "period": batch["period"], "producer": batch["commit"], "sha256": sha,
         "counts": {s: len(rows) for s, rows in batch["sources"].items()},
         "sourceCommits": {s: batch.get("carried", {}).get(s, {}).get("commit", batch["commit"])

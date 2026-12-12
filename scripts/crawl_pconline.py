@@ -322,6 +322,8 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
     if price is not None:
         item.update(price=price, price_url=final_url, price_checked_at=utc_now())
     specs = parse_specs(detail)
+    if item.get("gap_target") and not specs:
+        item["crawl_warning"] = "detail_specs_unavailable"
     detail_text = "；".join(f"{k}：{v}" for k, v in specs.items())
     numeric, backlight = keyboard_flags(detail_text)
     cpu_raw = text_from_spec(specs, "CPU型号", "处理器型号", "CPU") or item["title"]

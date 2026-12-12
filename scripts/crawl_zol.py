@@ -229,6 +229,8 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
         item["raw_html_saved"] = save_raw_response(detail, raw_dir / f"{product_id}.html")
 
     specs = parse_specs(detail)
+    if item.get("gap_target") and not specs:
+        item["crawl_warning"] = "detail_specs_unavailable"
     cpu_raw = text_from_spec(specs, "CPU型号", "处理器型号") or item["title"]
     cpu = extract_cpu_model(cpu_raw)
     cpu_brand, cpu_family = parse_cpu_fields(cpu_raw)
