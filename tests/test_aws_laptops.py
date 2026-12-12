@@ -186,6 +186,62 @@ def test_bounded_failures(monkeypatch, tmp_path):
     assert not (tmp_path / "accepted.json").exists()
 
 
+def test_mirror_recovery_does_not_reprocess_or_accept_stale_data(monkeypatch, tmp_path):
+    data = snapshot()
+    folder = tmp_path / data["period"]
+    folder.mkdir()
+    path = folder / batch.ASSET
+    batch.atomic(path, data)
+    origin = batch.lineage(data, batch.digest(path.read_bytes()))
+    state = {"period": data["period"], "started": data["started"], "commit": COMMIT, "draft": 12,
+             "origin": origin, "consumer": "b" * 40, "runs": [{"sn": "old", "failed": True}]}
+    batch.atomic(tmp_path / "state.json", state)
+    stages = [{"name": name, "status": "success"} for name in
+              ("获取线上发布基线", "校验AWS批次并合并审计发布", "发布到Cloudflare Pages")]
+    stages.append({"name": "发布到Codeberg Pages", "status": "error"})
+    result = {"status": "error", "pipelinesStatus": {"job": {"stages": stages}}}
+    monkeypatch.setattr(pipeline, "build_status", lambda *_: result)
+    monkeypatch.setattr(pipeline, "processing", lambda *_: pytest.fail("redispatched"))
+    monkeypatch.setattr(pipeline, "quota_available", lambda: False)
+    monkeypatch.setattr(pipeline, "readback", lambda *_: pytest.fail("stale"))
+    with pytest.raises(pytest.fail.Exception):
+        pipeline.tick(tmp_path, NOW, "c" * 40)
+    assert not (tmp_path / "accepted.json").exists()
+    monkeypatch.setattr(pipeline, "readback", lambda *_: None)
+    assert pipeline.tick(tmp_path, NOW, "c" * 40) == "accepted"
+    receipt = json.loads((folder / "receipt.json").read_bytes())
+    assert receipt["codeberg"]["status"] == "quota_blocked"
+    assert receipt["origin"] == origin and receipt["reconciled_primary_from"] == "old"
+    stages[1]["status"] = "error"
+    assert not pipeline.mirror_only_failure(result)
+
+
+def test_mirror_after_quota_recovery_dispatches_only_exact_archive(monkeypatch):
+    state = {"origin": batch.lineage(snapshot(), "b" * 64)}
+    calls = []
+
+    def request(path, **kwargs):
+        if path == "git/branches/main":
+            return {"commit": {"sha": COMMIT}}
+        calls.append(kwargs["body"]["env"])
+        return {"success": True, "sn": "new"}
+
+    monkeypatch.setattr(pipeline, "cnb", request)
+    monkeypatch.setattr(pipeline, "quota_available", lambda: False)
+    pipeline.mirror_tick(state, NOW, lambda: None)
+    monkeypatch.setattr(pipeline, "quota_available", lambda: True)
+    pipeline.mirror_tick(state, NOW, lambda: None)
+    assert not calls
+    pipeline.mirror_tick(state, NOW + timedelta(days=1), lambda: None)
+    assert calls == [{"AWS_CODEBERG_TAG": "cnb-data-aws-raw-20261201-" + "b" * 16}]
+    monkeypatch.setattr(pipeline, "build_status", lambda *_: {"status": "success"})
+    reads = []
+    monkeypatch.setattr(pipeline, "readback", lambda origin, sites: reads.append(sites))
+    pipeline.mirror_tick(state, NOW + timedelta(days=1), lambda: None)
+    assert reads == [("nbs3.jiucai.eu.org",)]
+    assert state["codeberg"]["status"] == "verified"
+
+
 def test_accepted_only_after_readback(monkeypatch, tmp_path):
     collected = []
 
@@ -204,6 +260,7 @@ def test_accepted_only_after_readback(monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline, "collect", produce)
     monkeypatch.setattr(pipeline.subprocess, "check_output", lambda *a, **k: "placeholder")
     monkeypatch.setattr(pipeline, "GitHub", Api)
+    monkeypatch.setattr(pipeline, "quota_available", lambda: False)
     monkeypatch.setattr(pipeline, "cnb", lambda *a: {"commit": Api().request()})
     monkeypatch.setattr(pipeline, "upload", lambda *a: 3)
     monkeypatch.setattr(pipeline, "processing", lambda *a: "verify")

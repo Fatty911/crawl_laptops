@@ -74,8 +74,14 @@ main:
         - name: install-deps
           script: |
             set -eu
-            test -n "$AWS_RAW_ID" && test -n "$AWS_RAW_SHA256"
-            test -n "$AWS_RAW_PERIOD" && test -n "$AWS_PRODUCER_SHA"
+            if [ -n "${AWS_CODEBERG_TAG:-}" ]; then
+              test -z "${AWS_RAW_ID:-}"
+            else
+              test -n "$AWS_RAW_ID"
+              test -n "$AWS_RAW_SHA256"
+              test -n "$AWS_RAW_PERIOD"
+              test -n "$AWS_PRODUCER_SHA"
+            fi
             python -m pip install -r requirements.txt
         - name: 获取线上发布基线
           script: |
@@ -105,11 +111,20 @@ main:
             PY
         - name: 校验AWS批次并合并审计发布
           timeout: 25m
-          script: python -m scripts.process_aws_batch
+          script: |
+            set -e
+            if [ -n "${AWS_CODEBERG_TAG:-}" ]; then
+              test "$(cat /tmp/cnb-verified-baseline-assets/selected-release.txt)" = "$AWS_CODEBERG_TAG"
+              python scripts/audit_pages_payload.py --payload baseline/laptops-latest.json
+              cp -R /tmp/cnb-verified-baseline-site/. docs/
+            else
+              python -m scripts.process_aws_batch
+            fi
         - name: 发布到Cloudflare Pages
           image: node:22
           script: |
             set -e
+            if [ -n "${AWS_CODEBERG_TAG:-}" ]; then exit 0; fi
             if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
               echo "❌ 未注入 CLOUDFLARE_API_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
               exit 1
@@ -136,6 +151,10 @@ main:
             [ "$OK" = 1 ] || { echo "❌ wrangler 两次部署均失败"; exit 1; }
         - name: 发布到Codeberg Pages
           script: |
+            if [ -n "${AWS_RAW_ID:-}" ]; then
+              echo "Codeberg uses a separate verified Release dispatch after primary readback"
+              exit 0
+            fi
             if [ -z "$CODEBERG_TOKEN" ]; then
               echo "未注入 CODEBERG_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
               exit 1
@@ -173,13 +192,15 @@ main:
           script: |
             set -e
             python - <<'PY'
+            import os
             from concurrent.futures import ThreadPoolExecutor
             from scripts.aws_batch import SITES
             from scripts.prepare_cnb_pages import verify
             def check(site):
                 verify("docs", "https://" + site, attempts=42, interval=12)
-            with ThreadPoolExecutor(max_workers=len(SITES)) as executor:
-                list(executor.map(check, SITES))
+            targets = SITES[2:] if os.getenv("AWS_CODEBERG_TAG") else SITES[:2]
+            with ThreadPoolExecutor(max_workers=len(targets)) as executor:
+                list(executor.map(check, targets))
             PY
       failStages:
         - name: 清理代理

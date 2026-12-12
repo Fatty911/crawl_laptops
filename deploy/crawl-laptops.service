@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=oneshot
 WorkingDirectory=/opt/crawl-laptops
 EnvironmentFile=/etc/crawl-laptops/dispatch.env
+LoadCredential=quota:/etc/crawl-laptops/codeberg-quota
 Environment=GH_CONFIG_DIR=/run/crawl-laptops-gh
 BindReadOnlyPaths=/root/.config/gh:/run/crawl-laptops-gh
 ExecStart=/usr/bin/python3 -B -m scripts.aws_pipeline

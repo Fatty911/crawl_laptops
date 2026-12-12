@@ -51,7 +51,8 @@ def isolated_worker(directory, cache):
         "-p", "IPAddressDeny=any", "-p", "IPAddressAllow=localhost", "-p", "MemoryMax=768M",
         "-p", "RuntimeMaxSec=3300", "-p", "TasksMax=24", "-p", "UMask=0077",
         "-p", "ProtectHome=true", "-p", "ProtectSystem=strict", "-p", "NoNewPrivileges=true",
-        "-p", "PrivateTmp=true", "-p", "InaccessiblePaths=/etc/crawl-laptops /run/crawl-laptops-mihomo/provider.yaml",
+        "-p", "PrivateTmp=true",
+        "-p", "InaccessiblePaths=/etc/crawl-laptops /run/crawl-laptops-mihomo/provider.yaml -/run/credentials",
         "-p", "ReadWritePaths=" + str(directory), "--working-directory=" + str(ROOT),
         sys.executable, "-B", "-m", "scripts.aws_collect", str(directory), str(cache),
     ], check=True)
@@ -113,17 +114,7 @@ def processing(state, save):
             save()
         return "pending"
     run = runs[-1]
-    rows = cnb("build/logs", params={"sha": commit, "event": "api_trigger",
-                                      "title": run["title"], "page_size": 30})["data"]
-    matches = [row["sn"] for row in rows if row["title"] == run["title"] and row["sha"] == commit
-               and row["event"] == "api_trigger" and row["slug"] == MIRROR
-               and row["sourceRef"] in ("main", "refs/heads/main")]
-    if (len(matches) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", matches[0])
-            or run.get("sn", matches[0]) != matches[0]):
-        raise ValueError("unconfirmed CNB dispatch, automatic redispatch blocked")
-    run["sn"] = matches[0]
-    save()
-    result = cnb("build/status/" + run["sn"])
+    result = build_status(commit, run, save)
     if result["status"] in ("error", "failed", "cancel", "canceled"):
         run["failed"] = True
         save()
@@ -137,9 +128,49 @@ def processing(state, save):
     return "verify"
 
 
-def readback(origin):
+def build_status(commit, run, save):
+    rows = cnb("build/logs", params={"sha": commit, "event": "api_trigger",
+                                      "title": run["title"], "page_size": 30})["data"]
+    matches = [row["sn"] for row in rows if row["title"] == run["title"] and row["sha"] == commit
+               and row["event"] == "api_trigger" and row["slug"] == MIRROR
+               and row["sourceRef"] in ("main", "refs/heads/main")]
+    if (len(matches) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", matches[0])
+            or run.get("sn", matches[0]) != matches[0]):
+        raise ValueError("unconfirmed CNB dispatch, automatic redispatch blocked")
+    run["sn"] = matches[0]
+    save()
+    return cnb("build/status/" + run["sn"])
+
+
+def mirror_only_failure(result):
+    """Recover a legacy combined job only when processing and primary deployment succeeded."""
+    pipelines = list(result.get("pipelinesStatus", {}).values())
+    if result.get("status") not in ("error", "failed") or len(pipelines) != 1:
+        return False
+    stages = {s["name"]: s["status"] for s in pipelines[0]["stages"]}
+    return (all(stages.get(stage) == "success" for stage in (
+        "获取线上发布基线", "校验AWS批次并合并审计发布", "发布到Cloudflare Pages"))
+        and stages.get("发布到Codeberg Pages") in ("error", "failed"))
+
+
+def github_api():
+    token = subprocess.check_output(["gh", "auth", "token", "--hostname", "github.com"],
+                                    text=True, timeout=15).strip()
+    return GitHub(REPO, token)
+
+
+def release_tag(origin):
+    return "cnb-data-" + tag(origin["period"], origin["sha256"])
+
+
+def readback(origin, sites=SITES[:2]):
+    release = github_api().get_release(release_tag(origin))
+    if (not release or release["draft"] or release["prerelease"]
+            or release.get("tag_name") != release_tag(origin)):
+        raise ValueError("expected published release missing")
+    hashes = {a["name"]: a["digest"] for a in release["assets"] if a["state"] == "uploaded"}
     expected = None
-    for site in SITES:
+    for site in sites:
         def read(name):
             response = requests.get(f"https://{site}/data/{name}", params={"check": time.time_ns()},
                                     headers={"Cache-Control": "no-cache"}, timeout=35, allow_redirects=False)
@@ -149,13 +180,60 @@ def readback(origin):
 
         raw = read("manifest.json")
         manifest = json.loads(raw)
-        if manifest.get("aws") != origin or (expected is not None and expected != raw):
+        if (manifest.get("aws") != origin or (expected is not None and expected != raw)
+                or hashes.get("manifest.json") != "sha256:" + digest(raw)
+                or hashes.get("laptops-latest.json") != "sha256:" + manifest["latestSha256"]):
             raise ValueError(f"{site} manifest mismatch")
         expected = raw
         data = read("latest.json")
         if (digest(data) != manifest["latestSha256"] or len(json.loads(data)["items"]) != manifest["rowCount"]
                 or manifest["rowCount"] < 50):
             raise ValueError(f"{site} payload mismatch")
+
+
+def quota_available():
+    token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "quota").read_text().strip()
+    response = requests.get("https://codeberg.org/api/v1/user/quota/check",
+                            params={"subject": "size:repos:all"}, headers={"Authorization": "token " + token},
+                            allow_redirects=False, timeout=20)
+    response.raise_for_status()
+    return response.json() is True
+
+
+def mirror_tick(state, now, save):
+    """An unavailable secondary host must not replay the merge or stall the next cycle."""
+    mirror = state.setdefault("codeberg", {"status": "pending"})
+    if mirror["status"] == "verified":
+        return
+    if mirror.get("run") and not mirror["run"].get("failed"):
+        result = build_status(mirror["commit"], mirror["run"], save)
+        if result["status"] == "success":
+            readback(state["origin"], SITES[2:])
+            mirror["status"] = "verified"
+        elif result["status"] in ("error", "failed", "cancel", "canceled"):
+            mirror["run"]["failed"] = True
+            mirror["status"] = "failed"
+        save()
+        return
+    day = now.astimezone(BEIJING).date().isoformat()
+    if mirror.get("checked") == day:
+        return
+    mirror["checked"] = day
+    if not quota_available():
+        mirror["status"] = "quota_blocked"
+        save()
+        return
+    mirror["commit"] = cnb("git/branches/main")["commit"]["sha"]
+    release = release_tag(state["origin"])
+    mirror["run"] = {"title": f"codeberg {release} {day}"}
+    mirror["status"] = "pending"
+    save()
+    response = cnb("build/start", body={
+        "branch": "main", "sha": mirror["commit"], "event": "api_trigger", "sync": "false",
+        "title": mirror["run"]["title"], "env": {"AWS_CODEBERG_TAG": release}})
+    if response.get("success") is True and response.get("sn"):
+        mirror["run"]["sn"] = response["sn"]
+        save()
 
 
 def tick(directory, now, commit):
@@ -169,6 +247,11 @@ def tick(directory, now, commit):
         if state.get("failures", 0) >= 2:
             raise RuntimeError("two failed batches, circuit open")
         if cycle <= state["period"]:
+            if state["phase"] == "accepted":
+                def save_mirror():
+                    atomic(ledger, state)
+                    atomic(directory / state["period"] / "receipt.json", state)
+                mirror_tick(state, now, save_mirror)
             return state["phase"]
         state = {"failures": state.get("failures", 0)}
     state.setdefault("started", now.isoformat())
@@ -180,7 +263,10 @@ def tick(directory, now, commit):
     folder = directory / cycle
     folder.mkdir(mode=0o700, exist_ok=True)
     path, cache = folder / ASSET, directory / "accepted.json"
-    if state["commit"] != commit:
+    # A frozen batch can only be reconciled against its original dispatch,
+    # captured bytes and published Release, never rebound to a newer commit.
+    reconcile = state.get("runs") and state["runs"][-1].get("failed") and path.exists()
+    if state["commit"] != commit and not reconcile:
         # An isolated source can be retried after a transport fix. Never relabel
         # already captured rows or replace a frozen/possibly dispatched batch.
         if (path.exists() or "origin" in state or "draft" in state or "runs" in state
@@ -225,15 +311,13 @@ def tick(directory, now, commit):
                       "sources": sources, "failed": failed, "carried": state.get("carried", {})})
     data = path.read_bytes()
     sha = digest(data)
-    batch = check_batch(data, sha, cycle, commit)
+    batch = check_batch(data, sha, cycle, state["commit"])
     origin = lineage(batch, sha)
     if state.setdefault("origin", origin) != origin:
         raise ValueError("frozen snapshot changed")
     if "draft" not in state:
         save()
-        token = subprocess.check_output(["gh", "auth", "token", "--hostname", "github.com"],
-                                        text=True, timeout=15).strip()
-        api = GitHub(REPO, token)
+        api = github_api()
         github = api.request("GET", "/commits/main")
         mirror = cnb("git/branches/main")["commit"]
         if github["sha"] != commit:
@@ -243,14 +327,24 @@ def tick(directory, now, commit):
         state["consumer"] = mirror["sha"]
         state["draft"] = upload(api, path, origin)
         save()
+    if reconcile:
+        run = state["runs"][-1]
+        result = build_status(state["consumer"], run, save)
+        if mirror_only_failure(result):
+            state["reconciled_primary_from"] = run["sn"]
+        elif commit != state["commit"]:
+            raise ValueError("failed batch requires original producer")
     for _ in range(90):
-        phase = processing(state, save)
+        phase = "verify" if state.get("reconciled_primary_from") else processing(state, save)
         if phase == "verify":
             readback(origin)
             previous = json.loads(cache.read_bytes()) if cache.exists() else {}
             atomic(cache, {**previous, **batch["sources"]})
             state["failures"] = 0
-            return finish("accepted")
+            state["codeberg"] = {"status": "pending"}
+            finish("accepted")
+            mirror_tick(state, now, lambda: finish("accepted"))
+            return "accepted"
         if phase == "quarantined":
             return finish(phase)
         if phase == "retry":
@@ -268,6 +362,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = tick(STATE, datetime.now(timezone.utc), (ROOT / "REVISION").read_text().strip())
         print("laptop batch", result)
+        if result == "accepted":
+            print("Codeberg", json.loads((STATE / "state.json").read_bytes())["codeberg"]["status"])
         return 1 if result == "quarantined" else 0
 
 

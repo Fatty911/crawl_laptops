@@ -29,12 +29,14 @@ notebook/barebone 类，且标题或参数还要证明是笔记本、游戏本�
 2. 每源重新扫描榜单，最多 120 条。只复用上期已验收、来源、商品编号、标题和链接均一致且未满 31 天的成功详情。首次还从已记录的 ZOL 目录中选最多 600 个未覆盖链接查参数，历史价格不沿用。单源不足 50 条失败，其他合格来源可以继续，所有来源失败则隔离。
 3. `scripts.aws_pipeline` 把原始 JSON 写入未发布的 GitHub Release 草稿。CNB 的 `api_trigger` 按草稿 ID、生产提交、半月周期和 SHA-256 接收，首轮还校验并重放进度重置前的 ZOL 详情存档。运行数据、代理配置和凭据均不随代码提交。
 4. CNB 独立完成合并、基线保留、资格审计和发布。以最近完整的不可变 Release 为准，禁止丢失合格身份、减少总行数或丢失来源。GitHub Actions 部署指定 Release，Cloudflare 和 Codeberg 使用同一站点文件。
-5. CNB 确认三站清单。AWS 复核每站清单、数据摘要和行数后才更新缓存。处理明确失败最多重试两次，超限隔离，连续两批隔离后停止。触发结果不明时按指定提交与标题核对原构建，禁止重复提交。
+5. CNB 确认 GitHub Pages 和 Cloudflare 的清单，AWS 对照 Release 复核两站清单、数据摘要和行数后才更新缓存。处理明确失败最多重试两次，超限隔离，连续两批隔离后停止。触发结果不明时按指定提交与标题核对原构建，禁止重复提交。
+6. Codeberg 单独验收。配额不足时记录 `quota_blocked`，每天白天检查一次。恢复后由 CNB 只部署当前已校验的 Release，不重新抓取、合并或发布主站。第三站通过独立回读后才标记为 `verified`。
 
 ### 运行维护
 
 - AWS 使用仓库 `deploy/` 中的三个 systemd 单元。将已审查提交的 `scripts/`、`config/`、`crawl_state/zol/items.jsonl` 部署到 `/opt/crawl-laptops`，将 GitHub 完整提交号写到同目录的 `REVISION`。GitHub 与 CNB 的 main 必须有相同的 Git 树，分别固定生产与处理提交。运行机需 Python、requirements.txt 中的库、gh 和 `/opt/crawl-laptops-bin/mihomo`。将订阅配置放在权限为 0600 的 `/etc/crawl-laptops/subscriptions`，只让代理服务通过 systemd 读取。只启用 timer。
 - 仅调度进程使用主机的 gh 配置和 `/etc/crawl-laptops/dispatch.env` 中的 CNB_BUILD_TOKEN。该文件权限 0600。CNB 继续从现有私有环境读取发布凭据。禁止把凭据写进命令行、源码、日志或批次。
+- 调度单元通过 systemd 的 `LoadCredential` 读取权限 0600 的 `/etc/crawl-laptops/codeberg-quota`，只查询 Codeberg 仓库配额。镜像写入仍在 CNB 运行。
 - 使用 `systemctl status crawl-laptops.timer`、`journalctl -u crawl-laptops.service` 和 `/var/lib/crawl-laptops/state.json` 核对阶段。按周期保存原始快照和回执。处理失败先核对已登记构建与三站清单，保留原始批次和上期缓存。
 - 分源补采允许在首次采集结束、整批尚未封存时切换已审核版本。已完成的源保留原始提交和文件摘要，接收端逐源复核。进入上传阶段后，未完成批次必须沿用原版本。
 - 旧版 GitHub 抓取、自动修复工作流维持禁用。代码推送由 CNB 运行测试，GitHub 校验 Markdown 隐私。
