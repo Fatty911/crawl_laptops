@@ -1,3 +1,4 @@
+import io
 import json
 import time
 
@@ -137,3 +138,81 @@ def test_offline_cache_requires_digest(tmp_path):
     (cache / digest(b"zip")).write_bytes(b"wrong")
     with pytest.raises(ValueError):
         routes.load_baseline(cache, offline=True)
+
+
+def test_refused_payment_switches_immediately(monkeypatch, tmp_path):
+    attempts = []
+
+    def dispatch(run, sha):
+        attempts.append(run["name"])
+        if run["name"] == "github":
+            raise routes.Refused("HTTP 402")
+        return "sn"
+
+    monkeypatch.setattr(routes, "prepare_route", lambda name, *_: record(name))
+    monkeypatch.setattr(routes, "dispatch", dispatch)
+    ledger = {}
+    assert routes.advance(tmp_path, ledger, lambda: None, JOB, SHA, ORIGIN, ("github", "cnb")) is None
+    assert attempts == ["github", "cnb"]
+    assert ledger["attempts"][0]["status"] == "refused"
+
+
+def test_disconnected_release_keeps_verified_cf_only_until_recovery(monkeypatch, tmp_path):
+    run = record("gitlab")
+    data = output(run)
+    (tmp_path / SITE).write_bytes(data)
+    files = routes.verify(data, run, JOB, SHA, ORIGIN)
+    state = {"handoff": {"winner": run, "output": digest(data)}, "commit": ORIGIN["producer"]}
+    monkeypatch.setattr(relay, "github", lambda: (_ for _ in ()).throw(TimeoutError()))
+    monkeypatch.setattr(relay, "matched", lambda *a: False)
+    class Previous:
+        status_code = 200
+        content = b"prior"
+    monkeypatch.setattr(relay.requests, "get", lambda *a, **k: Previous())
+    pushes = []
+    monkeypatch.setattr(relay, "cloudflare", lambda *args: pushes.append(args))
+    with pytest.raises(ValueError, match="baseline"):
+        relay.deliver(tmp_path, state, lambda: None, files, dict(JOB, base_sha="stale"))
+    assert not pushes
+    assert not relay.deliver(tmp_path, state, lambda: None, files, dict(JOB, base_sha=digest(b"prior")))
+    assert len(pushes) == 1 and state["delivery"] == "release_pending"
+
+
+def test_restart_after_release_does_not_upload_again(tmp_path):
+    run = record("cnb")
+    data = output(run)
+    files = routes.verify(data, run, JOB, SHA, ORIGIN)
+    (tmp_path / SITE).write_bytes(data)
+    expected = "cnb-data-" + relay.tag(ORIGIN["period"], ORIGIN["sha256"])
+    sizes = {"laptops-latest.json": files["data/latest.json"], "manifest.json": files["data/manifest.json"],
+             SITE: data}
+    assets = [{"name": n, "size": len(raw), "state": "uploaded", "digest": "sha256:" + digest(raw)}
+              for n, raw in sizes.items()]
+    class Api:
+        def request(self, method, path):
+            assert method == "GET" and path == "/releases/latest"
+            return {"draft": False, "tag_name": expected, "assets": assets}
+        def assets(self, release):
+            return release["assets"]
+    state = {"origin": ORIGIN}
+    assert relay.release_once(Api(), tmp_path, state, lambda: None, files, JOB) == expected
+    assets[0]["digest"] = "sha256:" + "0" * 64
+    with pytest.raises(ValueError, match="bytes differ"):
+        relay.release_once(Api(), tmp_path, state, lambda: None, files, JOB)
+
+
+def test_mirror_http_identity_and_redirect_guard(monkeypatch):
+    class Response(io.BytesIO):
+        def geturl(self):
+            return site.MIRROR
+
+    def fetch(req, timeout):
+        assert req.get_header("User-agent").startswith("crawl-laptops-site-mirror/")
+        assert req.full_url.startswith(site.MIRROR)
+        return Response(b"ok")
+
+    monkeypatch.setattr(site.urllib.request, "urlopen", fetch)
+    assert site.mirror_files() == {k: b"ok" for k in site.FILES}
+    monkeypatch.setattr(Response, "geturl", lambda self: "https://unrelated.invalid")
+    with pytest.raises(ValueError):
+        site.mirror_files()

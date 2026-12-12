@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import urllib.parse
+from urllib.error import HTTPError
 import zipfile
 
 import requests
@@ -25,7 +26,11 @@ ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = Path("/etc/crawl-laptops")
 DEFAULT = ("github", "cnb", "gitlab")
 WAIT = 12 * 60
-ERRORS = (OSError, ValueError, KeyError, subprocess.SubprocessError, requests.RequestException)
+ERRORS = (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.SubprocessError)
+
+
+class Refused(ValueError):
+    """A provider explicitly declined the request; no dispatch to reconcile."""
 
 
 def routes():
@@ -56,6 +61,8 @@ def request(host, path, *, body=None, method=None, binary=False):
         if not location.startswith("https://"):
             raise ValueError("invalid storage location")
         response = requests.get(location, timeout=60, allow_redirects=False)
+    if response.status_code in (401, 402, 403, 422, 429):
+        raise Refused(f"{host} HTTP {response.status_code}")
     if not 200 <= response.status_code < 300:
         raise ValueError(f"{host} HTTP {response.status_code}")
     return response.content if binary else response.json()
@@ -329,6 +336,8 @@ def advance(folder, ledger, save, job, sha, origin, order=None):
                 return files
             if result == "failed":
                 record["failed"] = True
+            else:
+                record.pop("unavailable", None)
         except ERRORS as error:
             record["error"] = type(error).__name__
             record["unavailable"] = record.get("unavailable", 0) + 1
@@ -352,6 +361,10 @@ def advance(folder, ledger, save, job, sha, origin, order=None):
             record["id"] = dispatch(record, sha)
         except ERRORS as error:
             record["error"] = type(error).__name__
+            if isinstance(error, Refused) or (isinstance(error, HTTPError) and error.code in (401, 402, 403, 422, 429)):
+                record.update(failed=True, status="refused")
+                save()
+                continue
         save()
         print("processor dispatched", name, record.get("id"), flush=True)
         return None

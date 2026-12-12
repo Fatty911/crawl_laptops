@@ -20,7 +20,10 @@ MIRROR = "https://nbs2.jiucai.eu.org/"
 
 def mirror_files():
     def fetch(name):
-        with urllib.request.urlopen(MIRROR + ("" if name == "index.html" else name), timeout=8) as response:
+        request = urllib.request.Request(MIRROR + ("" if name == "index.html" else name),
+                                         headers={"User-Agent": "crawl-laptops-site-mirror/1.0",
+                                                  "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(request, timeout=8) as response:
             if not response.geturl().startswith(MIRROR):
                 raise ValueError("unexpected mirror redirect")
             data = response.read((8 << 20) + 1)

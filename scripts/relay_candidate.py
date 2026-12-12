@@ -94,7 +94,8 @@ def release_once(api, folder, state, save, files, job):
 def deliver(folder, state, save, files, job):
     """Only the winner may reach the public endpoints, including during recovery."""
     frozen = state["handoff"]
-    if (job["rehearsal"] or frozen["winner"]["ticket"] != json.loads(files["data/manifest.json"])["processing"]["ticket"]
+    if (job["rehearsal"] or json.loads(files["data/manifest.json"])["processing"]["rehearsal"] is not False
+            or frozen["winner"]["ticket"] != json.loads(files["data/manifest.json"])["processing"]["ticket"]
             or digest((folder / SITE).read_bytes()) != frozen["output"]):
         raise ValueError("non-production or unbound output")
     try:
