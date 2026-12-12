@@ -119,24 +119,25 @@ def test_early_window_cannot_start_increment_or_overtake_pending_work(tmp_path):
 
 def test_pacing_samples_each_interval_and_stops_before_deadline(monkeypatch):
     clock = [10.0]
-    intervals = iter([1.5, 3.5, 2.25])
+    intervals = iter([5.0, 10.0, 7.25])
 
     def sample(lo, hi):
-        assert (lo, hi) == (1.5, 3.5)
+        assert (lo, hi) == (5.0, 10.0)
         return next(intervals)
 
     monkeypatch.setattr(collect.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(collect.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     monkeypatch.setattr(collect.random, "uniform", sample)
-    pacer = collect.DetailPacer()
-    assert pacer.wait(17) and clock[0] == 10
-    assert pacer.wait(17) and clock[0] == 11.5
+    pacer = collect.RequestPacer()
+    assert pacer.wait(32) and clock[0] == 10
+    assert pacer.wait(32) and clock[0] == 15
     clock[0] += 1
-    assert pacer.wait(17) and clock[0] == 15
-    assert not pacer.wait(17) and clock[0] == 15
+    assert pacer.wait(32) and clock[0] == 25
+    assert not pacer.wait(32) and clock[0] == 25
 
 
-def test_early_worker_shares_one_pacer_across_sources(tmp_path, monkeypatch):
+@pytest.mark.parametrize("gap_day", [DAY, None])
+def test_worker_shares_one_pacer_across_sources(tmp_path, monkeypatch, gap_day):
     class Morning(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -154,11 +155,49 @@ def test_early_worker_shares_one_pacer_across_sources(tmp_path, monkeypatch):
     monkeypatch.setattr(collect, "check_live", lambda: 2)
     monkeypatch.setattr(collect, "collect", capture)
     batch.atomic(tmp_path / "peer-targets.json", [published()])
-    collect.worker(tmp_path, tmp_path / "cache", DAY)
+    collect.worker(tmp_path, tmp_path / "cache", gap_day)
     assert set(seen) == set(batch.HOSTS)
     day, shared = seen["JD"]
-    assert day == DAY and isinstance(shared, collect.DetailPacer)
+    assert day == gap_day and isinstance(shared, collect.RequestPacer)
     assert all(pacer is shared for _, pacer in seen.values())
+
+
+def test_rankings_details_redirects_and_retries_share_transport_clock(monkeypatch):
+    clock = [100.0]
+    starts = []
+    monkeypatch.setattr(collect.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(collect.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(collect.random, "uniform", lambda *_: 7.5)
+
+    def send(adapter, request, **kwargs):
+        starts.append(clock[0])
+        response = collect.requests.Response()
+        response.url = request.url
+        response.request = request
+        response._content = b""
+        response.status_code = 200
+        if len(starts) == 1:
+            response.status_code = 302
+            response.headers["Location"] = "/redirect"
+        return response
+
+    monkeypatch.setattr(collect.requests.adapters.HTTPAdapter, "send", send)
+    pacer = collect.RequestPacer()
+    url = listing()["source_url"]
+    with collect.session_for(url, pacer, 130) as ranking, collect.session_for(url, pacer, 130) as details:
+        ranking.get(url)
+        ranking.get_adapter(url).max_retries.new().sleep()
+        details.get(url)
+        with pytest.raises(collect.requests.Timeout):
+            details.get(url)
+    assert starts == [100, 107.5, 122.5]
+
+
+def test_budget_covers_normal_three_source_pacing():
+    pages = sum(count + 1 for _, count, _ in collect.SOURCES.values())
+    requests = pages + len(batch.HOSTS) * batch.MAX_ROWS
+    assert collect.COLLECTION_SECONDS > (requests - 1) * collect.REQUEST_INTERVAL[1]
+    assert collect.COLLECTION_SECONDS + 300 + 60 < 75 * 60
 
 
 def test_specific_missing_variant_beats_unrelated_rank_head():

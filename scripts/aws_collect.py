@@ -30,6 +30,8 @@ CONTROL = "http://" + CONTROLLER
 PROBE = ("1.1.1.1", 443)
 SOURCES = {"JD": (jd, 6, "https://www.jd.com/"), "ZOL": (zol, 6, zol.RANKING_REFERER),
            "PConline": (pc, 12, pc.BASE_URL + "/notebook/")}
+REQUEST_INTERVAL = (5.0, 10.0)
+COLLECTION_SECONDS = 66 * 60
 
 
 class ProxyError(RuntimeError):
@@ -97,8 +99,12 @@ def check_isolation():
             raise
 
 
-def session_for(referer):
-    session = make_session()
+def session_for(referer, pacer=None, deadline=None):
+    def before_request():
+        if not pacer.wait(deadline):
+            raise requests.Timeout("collection time budget exhausted")
+
+    session = make_session(before_request=before_request if pacer else None)
     session.trust_env = False
     session.proxies = {"https": PROXY, "http": PROXY}
     # Each ranking/detail opens a new tunnel, so Mihomo advances round-robin.
@@ -108,7 +114,7 @@ def session_for(referer):
 
 def ranking(source, page, session):
     if source == "JD":
-        html, url = get_html(session, jd.sales_url(page), delay=0.35)
+        html, url = get_html(session, jd.sales_url(page))
         if jd.is_risk_page(html, url):
             raise ValueError("ranking unavailable")
         rows = jd.parse_search_page(html, page)
@@ -116,7 +122,7 @@ def ranking(source, page, session):
         module = SOURCES[source][0]
         target = (zol.RANKING_URL.format(page=page) if module == zol
                   else pc.ranking_url((page - 1) * pc.PAGE_SIZE))
-        html, url = get_html(session, target, encoding="gb18030", delay=0.35)
+        html, url = get_html(session, target, encoding="gb18030")
         rows = module.parse_ranking_page(html, page)
     session.headers["Referer"] = url
     for row in rows:
@@ -156,7 +162,7 @@ def discovery(cards, path=Path("crawl_state/zol/items.jsonl")):
     return targets[:BACKFILL]
 
 
-class DetailPacer:
+class RequestPacer:
     """Space starts across all sources, leaving requests themselves concurrent."""
 
     def __init__(self):
@@ -173,11 +179,11 @@ class DetailPacer:
                 now = time.monotonic()
                 if now >= deadline:
                     return False
-            self.next_start = now + random.uniform(1.5, 3.5)
+            self.next_start = now + random.uniform(*REQUEST_INTERVAL)
             return True
 
 
-def parallel_details(source, cards, previous, deadline, *, gap=False, pacer=None):
+def parallel_details(source, cards, previous, deadline, *, gap=False, pacer):
     # Bound parallelism and keep one independent HTTP session per worker.
     targets = list(cards.values())
     module, _, referer = SOURCES[source]
@@ -186,7 +192,7 @@ def parallel_details(source, cards, previous, deadline, *, gap=False, pacer=None
 
     def fetch(chunk):
         result = []
-        with session_for(referer) as session:
+        with session_for(referer, pacer, deadline) as session:
             for index, card in enumerate(chunk):
                 if time.monotonic() >= deadline:
                     break
@@ -194,9 +200,7 @@ def parallel_details(source, cards, previous, deadline, *, gap=False, pacer=None
                     print(source, index, "/", len(chunk), "healthy", check_live(), flush=True)
                 row = reuse(card, previous.get(card["source_product_id"]), datetime.now(timezone.utc))
                 if row is None:
-                    if pacer and not pacer.wait(deadline):
-                        break
-                    row = module.enrich_item(session, card, 0 if pacer else 0.5)
+                    row = module.enrich_item(session, card, 0)
                     row["fetched_at"] = datetime.now(timezone.utc).isoformat()
                 if "discovery_rank" in card:
                     # Archived hints must resolve to their actual current parameter page.
@@ -297,10 +301,12 @@ def gap_pages(source, day):
 
 
 def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
+    if pacer is None:
+        pacer = RequestPacer()
     module, pages, referer = SOURCES[source]
     previous = {row["source_product_id"]: row for row in old}
     cards = {}
-    with session_for(referer) as session:
+    with session_for(referer, pacer, deadline) as session:
         scan = gap_pages(source, gap_day) if gap_day else range(1, pages + 1)
         for page in scan:
             if time.monotonic() >= deadline:
@@ -350,9 +356,7 @@ def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
                 if jd_misses >= 3:
                     row = {**card, **jd.title_spec_fields(card["title"]), "crawl_warning": "ranking_only"}
                 else:
-                    if pacer and not pacer.wait(deadline):
-                        break
-                    row = module.enrich_item(session, card, 0 if pacer else 0.45)
+                    row = module.enrich_item(session, card, 0)
                     warning = row.get("crawl_warning")
                     jd_misses = jd_misses + 1 if warning else 0
                     if warning == "detail_risk_verification":
@@ -383,8 +387,8 @@ def worker(directory, cache, gap_day=None):
         if (gap_day not in GAP_DAYS or gap_day != now.strftime("%Y%m%d")
                 or not GAP_START <= (now.hour, now.minute) < (16, 0) or not old.get("published")):
             raise ValueError("invalid gap worker window or target snapshot")
-    deadline = time.monotonic() + 3000
-    pacer = DetailPacer() if gap_day else None
+    deadline = time.monotonic() + COLLECTION_SECONDS
+    pacer = RequestPacer()
 
     def run(source):
         target = directory / (source + ".json")

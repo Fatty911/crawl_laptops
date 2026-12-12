@@ -27,7 +27,7 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def make_session(cookie: str | None = None) -> requests.Session:
+def make_session(cookie: str | None = None, *, before_request=None) -> requests.Session:
     session = requests.Session()
     session.headers.update(
         {
@@ -36,7 +36,21 @@ def make_session(cookie: str | None = None) -> requests.Session:
             "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         }
     )
-    retry = Retry(
+    class PacedRetry(Retry):
+        # urllib3 clones the retry policy on each attempt. The closure keeps
+        # every clone on the same clock, after any server-requested backoff.
+        def sleep(self, response=None):
+            super().sleep(response)
+            before_request()
+
+    class PacedAdapter(HTTPAdapter):
+        def send(self, request, **kwargs):
+            before_request()
+            return super().send(request, **kwargs)
+
+    retry_type = PacedRetry if before_request else Retry
+    adapter_type = PacedAdapter if before_request else HTTPAdapter
+    retry = retry_type(
         total=3,
         connect=3,
         read=3,
@@ -47,7 +61,7 @@ def make_session(cookie: str | None = None) -> requests.Session:
         respect_retry_after_header=True,
         raise_on_status=False,
     )
-    adapter = HTTPAdapter(max_retries=retry)
+    adapter = adapter_type(max_retries=retry)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     if cookie:

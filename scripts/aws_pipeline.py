@@ -17,7 +17,7 @@ from scripts.aws_batch import (ASSET, BEIJING, GAP_DAYS, GAP_START, INCREMENT_ST
                                check_rows, lineage, period, tag)
 from scripts import processor_routes as routes
 from scripts.relay_candidate import deliver
-from scripts.aws_collect import PROBE, ProxyError, check_live
+from scripts.aws_collect import COLLECTION_SECONDS, PROBE, ProxyError, check_live
 from scripts.aws_mihomo import UNIT
 from scripts.publish_github_release import GitHub
 
@@ -79,7 +79,7 @@ def isolated_worker(directory, cache, *gap_day):
     subprocess.run([
         "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit=crawl-laptops-worker",
         "-p", "IPAddressDeny=any", "-p", "IPAddressAllow=localhost", "-p", "MemoryMax=768M",
-        "-p", "RuntimeMaxSec=3300", "-p", "TasksMax=24", "-p", "UMask=0077",
+        "-p", f"RuntimeMaxSec={COLLECTION_SECONDS + 300}", "-p", "TasksMax=24", "-p", "UMask=0077",
         "-p", "ProtectHome=true", "-p", "ProtectSystem=strict", "-p", "NoNewPrivileges=true",
         "-p", "PrivateTmp=true",
         "-p", "InaccessiblePaths=/etc/crawl-laptops /run/crawl-laptops-mihomo/provider.yaml -/run/credentials",
