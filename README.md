@@ -54,7 +54,7 @@ PConline 优先读取本商品的参数页报价，其次使用同一商品卡�
 - `scripts/download_latest_crawler_artifact.py`：从 Actions 获取各来源最新成功 artifact。
 - `scripts/analysis/merge_evidence_report.py`：生成合并证据统计。
 - `docs/`：无框架的响应式 Pages 单页应用。
-- `config/filter_conditions.json`：强制条件、默认条件和筛选分组的单一配置源。
+- `config/filter_conditions.json`：强制条件和默认条件。表头的 `data-fields` 决定每列对应的筛选项，卡片视图通过“全部筛选”复用这些控件。
 
 ## 本地开发
 

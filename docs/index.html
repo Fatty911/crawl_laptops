@@ -40,34 +40,32 @@
       </section>
 
       <section class="workspace">
-        <button id="filter-toggle" class="filter-toggle" type="button" aria-expanded="false">
-          筛选中心 <span id="active-filter-count">0</span>
-        </button>
-        <aside id="filter-panel" class="filters" aria-label="筛选中心">
+        <aside id="filter-panel" class="filters" popover="auto" aria-labelledby="filter-title">
           <div class="filter-heading">
-            <div><span class="section-index">01</span><h2>筛选中心</h2></div>
-            <button id="reset-filters" type="button">恢复默认</button>
+            <h2 id="filter-title">全部筛选</h2>
+            <button type="button" popovertarget="filter-panel" popovertargetaction="hide" aria-label="关闭筛选">×</button>
           </div>
-          <div class="filter-actions">
-            <button type="button" id="clear-filters">清空筛选</button>
-            <button type="button" id="apply-filters">应用筛选</button>
-          </div>
-          <label class="search-box">
-            <span>搜索型号或处理器</span>
-            <input id="search" type="search" placeholder="例如 ThinkBook / 8845H">
-          </label>
           <section class="gate-card" aria-label="不可取消的发布准入条件">
             <p>发布准入 · 始终生效</p>
             <div id="forced-filters"></div>
           </section>
           <div id="filter-groups"></div>
+          <div class="filter-actions">
+            <button id="clear-column" type="button">清除此列</button>
+            <button id="apply-filters" type="button">应用筛选</button>
+          </div>
         </aside>
 
         <div class="results">
           <div class="result-toolbar">
             <div>
-              <span class="section-index">02</span>
               <h2><strong id="visible-count">0</strong> 款符合当前条件</h2>
+            </div>
+            <div class="quick-filters">
+              <input id="search" type="search" aria-label="搜索型号或处理器" placeholder="搜索型号、品牌或处理器">
+              <button id="filter-toggle" type="button" aria-controls="filter-panel" aria-expanded="false">全部筛选 <span id="active-filter-count">0</span></button>
+              <button id="clear-filters" type="button">清空筛选</button>
+              <button id="reset-filters" type="button">恢复默认</button>
             </div>
             <div class="toolbar-actions">
               <div class="sort-builder">
@@ -90,18 +88,18 @@
             <table>
               <thead>
                 <tr>
-                  <th>机型</th>
-                  <th>处理器</th>
-                  <th>显卡</th>
-                  <th>屏幕</th>
-                  <th>分辨率</th>
-                  <th>亮度</th>
-                  <th>内存</th>
-                  <th>硬盘</th>
-                  <th>硬盘位<br>协议</th>
-                  <th>散热</th>
-                  <th>价格</th>
-                  <th>来源</th>
+                  <th scope="col" data-fields="brand"><button type="button" aria-controls="filter-panel" aria-expanded="false">机型</button></th>
+                  <th scope="col" data-fields="cpu_brand cpu_family"><button type="button" aria-controls="filter-panel" aria-expanded="false">处理器</button></th>
+                  <th scope="col" data-fields="gpu_type gpu"><button type="button" aria-controls="filter-panel" aria-expanded="false">显卡</button></th>
+                  <th scope="col" data-fields="screen_size refresh_rate"><button type="button" aria-controls="filter-panel" aria-expanded="false">屏幕</button></th>
+                  <th scope="col" data-fields="resolution"><button type="button" aria-controls="filter-panel" aria-expanded="false">分辨率</button></th>
+                  <th scope="col" data-fields="brightness"><button type="button" aria-controls="filter-panel" aria-expanded="false">亮度</button></th>
+                  <th scope="col" data-fields="memory_gb"><button type="button" aria-controls="filter-panel" aria-expanded="false">内存</button></th>
+                  <th scope="col" data-fields="storage_gb storage_protocol"><button type="button" aria-controls="filter-panel" aria-expanded="false">硬盘</button></th>
+                  <th scope="col" data-fields="battery_wh"><button type="button" aria-controls="filter-panel" aria-expanded="false">电池</button></th>
+                  <th scope="col" data-fields="ports"><button type="button" aria-controls="filter-panel" aria-expanded="false">接口</button></th>
+                  <th scope="col" data-fields="price"><button type="button" aria-controls="filter-panel" aria-expanded="false">价格</button></th>
+                  <th scope="col" data-fields="multi_source"><button type="button" aria-controls="filter-panel" aria-expanded="false">来源</button></th>
                 </tr>
               </thead>
               <tbody id="laptop-rows"></tbody>

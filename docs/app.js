@@ -69,7 +69,9 @@
     gpu: () => checkField("hideDedicated", "隐藏独立显卡", true) + fieldTemplates.gpu_model(),
     gpu_model: () => selectField("gpuModel", "显卡型号", [["", "全部"]]),
     screen_size: () => numberField("screenMin"),
-    resolution: () => selectField("resolution", "分辨率", [["", "全部"]]) + rangeField("brightnessMin", "brightnessMax", "亮度", "nits"),
+    resolution: () => selectField("resolution", "分辨率", [["", "全部"]]),
+    brightness: () => numberField("brightnessMin"),
+    storage_protocol: () => selectField("protocol", "硬盘协议", [["", "全部"]]),
     refresh_rate: () => numberField("refreshMin"),
     memory_gb: () => numberField("memoryMin"),
     storage_gb: () => numberField("storageMin"),
@@ -161,9 +163,9 @@
       <td>${display(item.resolution)}<span class="subtle">${display(item.color_gamut)}</span></td>
       <td>${display(item.brightness, "nits")}</td>
       <td>${display(item.memory_gb, "GB")}</td>
-      <td>${display(item.storage_gb, "GB")}</td>
-      <td>${display(item.storage_slots, "×M.2")}<span class="subtle">${display(item.storage_protocol)}</span></td>
-      <td>${display(item.cooling)}</td>
+      <td>${display(item.storage_gb, "GB")}<span class="subtle">${display(item.storage_protocol)}</span></td>
+      <td>${display(item.battery_wh, "Wh")}</td>
+      <td><div class="ports">${Array.isArray(item.ports) && item.ports.length ? `<details><summary>${item.ports.length} 组接口</summary>${escapeHtml(item.ports.join(" · "))}</details>` : "—"}</div></td>
       <td><span class="price">${money(quote(item))}</span><span class="subtle">${priceLabel(item)}</span></td>
       <td>${sourceBadges(item)}<span class="subtle">榜单 #${display(item.source_rank)}</span></td>
     </tr>`;
@@ -234,11 +236,16 @@
   }
 
   function renderFilterGroups() {
-    const groups = state.config?.groups || [];
+    const groups = [...document.querySelectorAll("th[data-fields]")].map((th, index) => {
+      const button = th.querySelector("button");
+      button.dataset.column = String(index);
+      button.setAttribute("aria-label", "筛选" + button.textContent);
+      return { label: button.textContent, fields: th.dataset.fields.split(" ") };
+    });
     $("#filter-groups").innerHTML = groups.map((group, index) => {
       const content = group.fields.map((field) => fieldTemplates[field]?.() || "").join("");
-      if (!content) return "";
-      return `<details class="filter-group" ${index < 3 || group.id === "price_brand" ? "open" : ""}>
+      if (!content) throw new Error("表头缺少筛选项");
+      return `<details class="filter-group" data-group="${index}" open>
         <summary>${escapeHtml(group.label)}</summary><div class="group-body">${content}</div>
       </details>`;
     }).join("");
@@ -331,6 +338,7 @@
       if (f.gpuModel && item.gpu !== f.gpuModel) return false;
       if (f.brand && item.brand !== f.brand) return false;
       if (f.resolution && item.resolution !== f.resolution) return false;
+      if (f.protocol && item.storage_protocol !== f.protocol) return false;
       if (f.portText?.trim()) {
         const ports = String(item.ports || "").trim().toLowerCase();
         if (!ports || ports.includes(f.portText.trim().toLowerCase()) === (f.portMode === "exclude")) return false;
@@ -450,7 +458,7 @@
       </section>`;
     }).join("");
     $("#empty-state").hidden = state.filtered.length !== 0;
-    $("#table-view").hidden = state.filtered.length === 0 || state.view !== "table";
+    $("#table-view").hidden = state.view !== "table";
     $("#card-view").hidden = state.filtered.length === 0 || state.view !== "cards";
   }
 
@@ -464,13 +472,21 @@
       chips.push([key, min == null ? name + " ≤ " + max : max == null ? name + " ≥ " + min :
         min + " ≤ " + name + " ≤ " + max]);
     }
-    for (const key of ["brand", "cpuBrand", "cpuModel", "gpuModel", "gpuType", "resolution"]) {
+    for (const key of ["brand", "cpuBrand", "cpuModel", "gpuModel", "gpuType", "resolution", "protocol"]) {
       if (f[key]) chips.push([key, $(`[data-filter="${key}"]`).selectedOptions[0].textContent]);
     }
     if (f.search.trim()) chips.push(["search", f.search.trim()]);
     if (f.hideDedicated) chips.push(["hideDedicated", "隐藏独显"]);
     if (f.multiOnly) chips.push(["multiOnly", "仅多源"]);
     if (f.portText?.trim()) chips.push(["portText", (f.portMode === "exclude" ? "接口不含 " : "接口含 ") + f.portText.trim()]);
+    for (const button of document.querySelectorAll("[data-column]")) {
+      const group = $(`[data-group="${button.dataset.column}"]`);
+      const active = [...group.querySelectorAll("[data-filter]")].some(input => {
+        const key = input.dataset.filter;
+        return key !== "portMode" && (input.type === "checkbox" ? f[key] : f[key] != null && f[key] !== "");
+      });
+      button.classList.toggle("filtered", active);
+    }
     $("#active-filter-count").textContent = chips.length;
     $("#active-filters").innerHTML = chips.map(([key, label]) =>
       `<button type="button" data-remove="${key}" title="移除此条件">${escapeHtml(label)} ×</button>`).join("");
@@ -504,15 +520,84 @@
     onFilterChange();
   }
 
+  function bindColumnFilters() {
+    const panel = $("#filter-panel");
+    let anchor;
+    function position() {
+      if (!anchor || !panel.matches(":popover-open")) return;
+      const rect = anchor.getBoundingClientRect();
+      if (rect.bottom < 0 || rect.top > innerHeight || rect.right < 0 || rect.left > innerWidth) {
+        panel.hidePopover();
+        return;
+      }
+      const gutter = 10;
+      const left = Math.min(rect.left, document.documentElement.clientWidth - panel.offsetWidth - gutter);
+      const below = rect.bottom + 6;
+      const top = below + panel.offsetHeight <= innerHeight - gutter ? below :
+        Math.min(rect.top - panel.offsetHeight - 6, innerHeight - panel.offsetHeight - gutter);
+      panel.style.left = Math.max(gutter, left) + "px";
+      panel.style.top = Math.max(gutter, top) + "px";
+    }
+    function openFilters(button) {
+      if (panel.matches(":popover-open")) panel.hidePopover();
+      anchor = button;
+      const column = button.dataset.column;
+      panel.classList.toggle("all-columns", column == null);
+      $("#filter-title").textContent = column == null ? "全部筛选" : button.textContent + "筛选";
+      $("#clear-column").textContent = column == null ? "清空筛选" : "清除此列";
+      for (const group of panel.querySelectorAll("[data-group]")) {
+        group.hidden = column != null && column !== group.dataset.group;
+        group.open = true;
+      }
+      button.setAttribute("aria-expanded", "true");
+      panel.showPopover();
+      panel.scrollTop = 0;
+      position();
+      if (column != null) panel.querySelector("[data-group]:not([hidden]) [data-filter]")?.focus({ preventScroll: true });
+    }
+    panel.addEventListener("beforetoggle", (event) => {
+      if (event.newState !== "closed") return;
+      anchor?.setAttribute("aria-expanded", "false");
+      // Invalid drafts have not been applied. Never leave one blocking another column.
+      for (const input of panel.querySelectorAll('[aria-invalid="true"]')) {
+        input.value = state.filters[input.dataset.filter] ?? "";
+      }
+      if (panel.querySelector('[aria-invalid="true"]')) onFilterChange();
+      anchor = null;
+    });
+    $("#filter-toggle").addEventListener("click", event => openFilters(event.currentTarget));
+    $("thead").addEventListener("click", event => {
+      const button = event.target.closest("[data-column]");
+      if (button) openFilters(button);
+    });
+    $("#clear-column").addEventListener("click", () => {
+      const column = anchor?.dataset.column;
+      if (column == null) resetFilters(false);
+      else {
+        for (const input of panel.querySelectorAll("[data-group]:not([hidden]) [data-filter]")) {
+          if (input.type === "checkbox") input.checked = false;
+          else if (input.tagName === "SELECT") input.selectedIndex = 0;
+          else input.value = "";
+        }
+        onFilterChange();
+      }
+    });
+    $("#apply-filters").addEventListener("click", event => {
+      if (onFilterChange(event)) panel.hidePopover();
+    });
+    panel.addEventListener("keydown", event => {
+      if (event.key === "Enter" && event.target.matches("input")) $("#apply-filters").click();
+    });
+    new ResizeObserver(position).observe(panel);
+    window.addEventListener("resize", position);
+    window.addEventListener("scroll", position, { passive: true });
+    $("#table-view").addEventListener("scroll", position, { passive: true });
+  }
+
   function bindControls() {
     $("#search").addEventListener("input", onFilterChange);
     $("#clear-filters").addEventListener("click", () => resetFilters(false));
-    $("#apply-filters").addEventListener("click", (event) => {
-      if (onFilterChange(event) && window.matchMedia("(max-width: 780px)").matches) {
-        $("#filter-panel").classList.remove("is-open");
-        $("#filter-toggle").setAttribute("aria-expanded", "false");
-      }
-    });
+    bindColumnFilters();
     $("#active-filters").addEventListener("click", (event) => {
       const key = event.target.closest("[data-remove]")?.dataset.remove;
       if (!key) return;
@@ -571,14 +656,9 @@
     $("#reset-filters").addEventListener("click", () => resetFilters(true));
     document.querySelectorAll("[data-view]").forEach((button) =>
       button.addEventListener("click", () => setView(button.dataset.view)));
-    $("#filter-toggle").addEventListener("click", () => {
-      const open = $("#filter-panel").classList.toggle("is-open");
-      $("#filter-toggle").setAttribute("aria-expanded", String(open));
-    });
   }
 
   async function load() {
-    bindControls();
     try {
       const [dataResponse, configResponse] = await Promise.all([
         fetch("data/latest.json", { cache: "no-cache" }),
@@ -610,7 +690,9 @@
         ["数据处理时间", payload.generated_at],
         ["前端格式变化时间", payload.frontendUpdatedAt],
       ].map(([label, value]) => `<span>${label} <strong>${stamp(value)}</strong></span>`).join("");
+      fillSelect("protocol", [...new Set(state.items.map(i => i.storage_protocol).filter(Boolean))].sort());
       renderForcedFilters();
+      bindControls();
       renderSortRules();
       $("#status").hidden = true;
       resetFilters(true);

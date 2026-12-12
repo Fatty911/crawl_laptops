@@ -35,3 +35,23 @@ def test_range_precision_unknowns_and_bound_validation():
     const document={addEventListener(){},querySelector:()=>({value:""})};
     """
     subprocess.run(["node", "-"], input=(prelude + js).encode(), timeout=10, check=True)
+
+
+def test_header_filter_mapping_covers_all_controls():
+    from bs4 import BeautifulSoup
+
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    page = BeautifulSoup((docs / "index.html").read_text(encoding="utf-8"), "html.parser")
+    headers = page.select("thead th")
+    assert len(headers) == 12
+    assert all(th.select_one('button[aria-controls="filter-panel"]') for th in headers)
+    fields = [key for th in headers for key in th["data-fields"].split()]
+    assert len(set(fields)) == len(fields)
+    assert set(fields) == {
+        "brand", "cpu_brand", "cpu_family", "gpu_type", "gpu", "screen_size", "refresh_rate",
+        "resolution", "brightness", "memory_gb", "storage_gb", "storage_protocol", "battery_wh",
+        "ports", "price", "multi_source",
+    }
+    assert page.select_one('#filter-panel[popover="auto"] #filter-groups')
+    assert page.select_one('#filter-toggle[aria-controls="filter-panel"]')
+    assert page.select_one("#forced-filters")
