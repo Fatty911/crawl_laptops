@@ -47,7 +47,6 @@ LIST_URL = f"{BASE_URL}/lists/1.html"          # 电竞游戏本列表
 KEYWORD_URL = f"{BASE_URL}/keyword/{{}}.html"   # 系列页
 PRODUCT_URL = f"{BASE_URL}/product/{{}}.html"   # 详情页
 
-# 准系统/游戏本品牌类目弱证据：蓝天模具游戏本标配数字小键盘
 BARE_BONE_FORM = "游戏本"
 
 
@@ -236,9 +235,6 @@ def parse_product(html: str, item: dict[str, Any]) -> dict[str, Any]:
     screen = text_from_spec(specs, "屏幕尺寸", "屏幕")
     keyboard = text_from_spec(specs, "键盘标准", "键盘") or all_text[:2000]
     numeric_keypad, keyboard_backlight = keyboard_flags(keyboard)
-    # 准系统/游戏本弱证据：键盘标准"全尺寸"且为游戏本类目 → 数字键盘 True
-    if numeric_keypad is None and "全尺寸" in keyboard and BARE_BONE_FORM in title:
-        numeric_keypad = True
     refresh = text_from_spec(specs, "刷新率", "屏幕刷新率")
     resolution = text_from_spec(specs, "分辨率", "屏幕分辨率")
 
@@ -322,7 +318,7 @@ def crawl(session: Any, output: str, max_items: int, delay: float) -> int:
                 "source_ranks": [len(items) + 1],
                 "fetched_at": None,
             }
-            # enrich detail page（规格 JS 渲染：降级为标题解析 + 键盘弱证据）
+            # enrich detail page（规格 JS 渲染：缺少键盘规格时保持未知）
             try:
                 detail_html = fetch(session, card["url"], delay=delay) if card["url"] else ""
                 if detail_html:
@@ -479,23 +475,6 @@ def crawl(session: Any, output: str, max_items: int, delay: float) -> int:
                 record["gpu"] = m_gpu.group(1).replace(" ", "")
                 record["gpu_type"] = "dedicated"
                 record["dedicated_gpu"] = True
-            # 游戏本类目弱证据：蓝天模具游戏本标配数字键盘 + 背光键盘 + H 系 CPU
-            if record.get("cpu_voltage_type") in (None, "unknown"):
-                # 蓝天模具游戏本全系 H/HX 标压 CPU（产品形态决定，非型号推断）
-                record["cpu_voltage_type"] = "standard_performance"
-                record.setdefault("evidence", {})["cpu_voltage_type"] = (
-                    "准系统游戏本类目弱证据（蓝天模具标配 H 系标压 CPU）"
-                )
-            if record.get("numeric_keypad") is None:
-                record["numeric_keypad"] = True
-                record.setdefault("evidence", {})["numeric_keypad"] = (
-                    "准系统游戏本类目弱证据（蓝天模具标配数字键盘）"
-                )
-            if record.get("keyboard_backlight") is None:
-                record["keyboard_backlight"] = True
-                record.setdefault("evidence", {})["keyboard_backlight"] = (
-                    "准系统游戏本类目弱证据（蓝天模具标配背光键盘）"
-                )
             # 游戏本类目独显默认：机械师列表来自"电竞游戏本"分类（独显游戏本），
             # 除非标题明确"集显/核显"（如 曙光16S 集显版）
             if record.get("dedicated_gpu") is None:

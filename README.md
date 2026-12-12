@@ -1,6 +1,6 @@
 # crawl_laptops
 
-一个面向实际选购的笔记本电脑多源数据管线：按热度抓取 ZOL、按销量抓取京东，进行跨来源身份去重和证据合并，只把满足严格准入条件的数据发布到 GitHub Pages。
+一个面向实际选购的笔记本电脑多源数据管线：按热度抓取 ZOL 和 PConline、按销量抓取京东，进行跨来源身份去重和证据合并，只把满足严格准入条件的数据发布到 GitHub Pages。
 
 站点域名：`https://nbs.jiucai.eu.org`
 
@@ -21,23 +21,22 @@ notebook/barebone 类，且标题或参数还要证明是笔记本、游戏本�
 对所有发布记录仍是硬门槛。前端默认隐藏独立显卡机型，但用户可以取消该
 可选条件；三个发布准入条件始终锁定。
 
-## 数据流
+## 半月增量流程
 
-```text
-ZOL 热度榜 ──► zol-data-YYYYMMDD ─┐
-                                   ├─► 身份去重/证据合并
-京东销量榜 ─► jd-data-YYYYMMDD ───┘       │
-                                          ├─► 严格准入
-上次 Release 基线 ─► 保留 + 防缩小 ───────┤
-                                          ├─► 审计 + 证据报告
-                                          └─► data-latest Release
-                                                    │
-                                                    └─► Pages SPA
-```
+北京时间每月 1 日、16 日 02:30，由 AWS 的 `crawl-laptops.timer` 启动采集。每半小时的状态检查只恢复未完成批次，已验收周期不再采集。关机错过时只补最近一期。旧版 CNB 定时抓取和 AWS 全流程 cron 停用。
 
-每个 crawler artifact 少于 50 行会立即失败。合并采用稳定身份键，`atomic_source_names` 将“中关村在线/ZOL”和“京东/JD”等别名归一为原子来源。上次已发布且仍满足规则的机型会被保留，superset 校验会阻止意外丢数，审计还会拦截来源整体回归。
+1. `scripts.aws_collect` 在只允许回环出口的临时单元内运行。使用现有 Mihomo 的 CRAWL 订阅池，每次请求关闭连接，下一条连接按 round-robin 轮换。规则不符、少于两个健康节点或无法证明直连被阻断时停止。
+2. 每源重新扫描榜单，最多 120 条。只复用上期已验收、来源、商品编号、标题和链接均一致且未满 31 天的成功详情。首次还从已记录的 ZOL 目录中选最多 600 个未覆盖链接查参数，历史价格不沿用。单源不足 50 条失败，其他合格来源可以继续，所有来源失败则隔离。
+3. `scripts.aws_pipeline` 把原始 JSON 写入未发布的 GitHub Release 草稿。CNB 的 `api_trigger` 按草稿 ID、生产提交、半月周期和 SHA-256 接收，首轮还校验并重放进度重置前的 ZOL 详情存档。运行数据、代理配置和凭据均不随代码提交。
+4. CNB 独立完成合并、基线保留、资格审计和发布。以最近完整的不可变 Release 为准，禁止丢失合格身份、减少总行数或丢失来源。GitHub Actions 部署指定 Release，Cloudflare 和 Codeberg 使用同一站点文件。
+5. CNB 确认三站清单。AWS 复核每站清单、数据摘要和行数后才更新缓存。处理明确失败最多重试两次，超限隔离，连续两批隔离后停止。触发结果不明时按指定提交与标题核对原构建，禁止重复提交。
 
-工作流还由 `scripts/validate_storage_policy.py` 做 fail-closed 护栏：运行时 `data/` 不得被 Git 跟踪，artifact 必须使用已登记前缀和短 retention；`single-source-repair.yml` 只能暂存五个受限脚本。`.github/workflows/ci.yml` 保留 PR 和 main push 触发声明及测试、编译、存储策略、补丁空白校验定义，但其 `validate` job 当前为 `if: false`，仓库配置将主流水线放在 `.cnb.yml`；远端运行状态本次未验证。
+### 运行维护
+
+- AWS 使用仓库 `deploy/` 中的两个 systemd 单元。将已审查提交的 `scripts/`、`config/`、`crawl_state/zol/items.jsonl` 部署到 `/opt/crawl-laptops`，将完整提交号写到同目录的 `REVISION`。GitHub 与 CNB 的 main 需一致。运行机需 Python、requirements.txt 中的库、gh 和独立的采集 Mihomo 服务。
+- 仅调度进程使用主机的 gh 配置和 `/etc/crawl-laptops/dispatch.env` 中的 CNB_BUILD_TOKEN。该文件权限 0600。CNB 继续从现有私有环境读取发布凭据。禁止把凭据写进命令行、源码、日志或批次。
+- 使用 `systemctl status crawl-laptops.timer`、`journalctl -u crawl-laptops.service` 和 `/var/lib/crawl-laptops/state.json` 核对阶段。按周期保存原始快照和回执。处理失败先核对已登记构建与三站清单，保留原始批次和上期缓存。
+- 旧版 GitHub 抓取、自动修复工作流维持禁用。代码推送由 CNB 运行测试，GitHub 校验 Markdown 隐私。
 
 ## 仓库结构
 
@@ -61,12 +60,7 @@ python -m pip install -r requirements.txt pytest
 python -m pytest tests/ -v
 ```
 
-抓取原始数据：
-
-```bash
-python scripts/crawl_zol.py --output data/raw/zol/latest.json
-python scripts/crawl_jd.py --output data/raw/jd/latest.json
-```
+生产采集只使用 AWS 隔离单元。本地开发用离线测试夹具，以下合并示例需准备已验证的原始文件。
 
 京东搜索页已改为 React 客户端渲染，并可能对数据中心 IP 返回风险验证。爬虫因此使用京东官方服务端渲染的销售排行榜（15 日销量降序）；详情页如被验证拦截，只从排行榜中的真实商品标题提取可确认字段，其余字段保持未知，不会把验证 HTML 当作数据。
 
@@ -84,22 +78,9 @@ python -m http.server 8000 --directory docs
 
 访问 `http://localhost:8000`。不要直接用 `file://` 打开页面，因为浏览器会阻止 `fetch()` 读取 JSON。
 
-## Actions 与发布
-
-- `crawl-zol.yml`：每周一 UTC 03:17 或手动运行。
-- `crawl-jd.yml`：每周二 UTC 03:47 或手动运行。
-- `merge-and-filter.yml`：任一爬虫成功后，下载两个来源各自最新的完整 artifact，合并、审计、更新滚动 Release，再触发 Pages。
-- `deploy-pages.yml`：从 `data-latest` Release 下载已审计 JSON，准备
-  `docs/data/latest.json`、`docs/data/manifest.json`，使用 GitHub Pages
-  Actions 部署并回读两个线上资产核对行数与版本。
-
-仓库需在 **Settings → Pages → Source** 中选择 **GitHub Actions**。自定义域由 `docs/CNAME` 声明为 `nbs.jiucai.eu.org`，DNS 侧应将该域名 CNAME 到 `fatty911.github.io`。私有仓库能否公开使用 Pages 取决于 GitHub 账户方案。
-
-工作流全部使用 action 的 `@main`（第三方 action 如引入则使用 `@main`/`@master`），不 pin commit SHA。
-
 ## 数据契约摘要
 
-Release 资产 `laptops-latest.json` 顶层包含 `schema_version`、`generated_at`、`count`、`sources`、`items` 和 `pipeline`。每个 item 至少包含：
+每个版本的 Release 资产 `laptops-latest.json` 顶层包含 `schema_version`、`generated_at`、`count`、`sources`、`items` 和 `pipeline`。每个 item 至少包含：
 
 - `identity_key`、`title`、`brand`、`model`
 - `cpu`、`cpu_voltage_type`

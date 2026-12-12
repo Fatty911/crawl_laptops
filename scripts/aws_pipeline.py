@@ -1,0 +1,239 @@
+"""Semi-monthly source-only producer. All publication decisions belong to CNB."""
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+import requests
+
+from scripts.aws_batch import (ASSET, HOSTS, REPO, SITES, atomic, check_batch, digest,
+                               lineage, period, tag)
+from scripts.aws_collect import PROBE
+from scripts.publish_github_release import GitHub
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE = Path("/var/lib/crawl-laptops")
+MIRROR = "xuerui911-mirror/crawl_laptops"
+RETRIES = 2
+
+
+def collect(directory, cache):
+    # Check the same destination outside and inside the firewall. Collection gets
+    # neither the dispatch credential nor the GitHub CLI profile.
+    with socket.create_connection(PROBE, timeout=5):
+        pass
+    subprocess.run([
+        "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit=crawl-laptops-worker",
+        "-p", "IPAddressDeny=any", "-p", "IPAddressAllow=localhost", "-p", "MemoryMax=768M",
+        "-p", "RuntimeMaxSec=3300", "-p", "TasksMax=24", "-p", "UMask=0077",
+        "-p", "ProtectHome=true", "-p", "ProtectSystem=strict", "-p", "NoNewPrivileges=true",
+        "-p", "PrivateTmp=true", "-p", "InaccessiblePaths=/etc/crawl-laptops",
+        "-p", "ReadWritePaths=" + str(directory), "--working-directory=" + str(ROOT),
+        sys.executable, "-B", "-m", "scripts.aws_collect", str(directory), str(cache),
+    ], check=True)
+
+
+def upload(api, path, origin):
+    """Resume a private draft by exact name. Never publish raw records or overwrite assets."""
+    name = tag(origin["period"], origin["sha256"])
+    matches = [r for r in api.request("GET", "/releases?per_page=100") if r["tag_name"] == name]
+    if not matches:
+        record = api.request("POST", "/releases", {
+            "name": name, "tag_name": name, "target_commitish": origin["producer"],
+            "draft": True, "make_latest": "false"})
+    elif len(matches) == 1:
+        record = matches[0]
+    else:
+        raise ValueError("ambiguous draft identity")
+    if not record["draft"] or record["target_commitish"] != origin["producer"]:
+        raise ValueError("wrong draft or revision")
+    if not record["assets"]:
+        api.upload(record, ASSET, path)
+    assets = api.assets(record)
+    if (len(assets) != 1 or assets[0]["name"] != ASSET
+            or assets[0]["digest"] != "sha256:" + origin["sha256"]
+            or assets[0]["state"] != "uploaded" or assets[0]["size"] != path.stat().st_size):
+        raise ValueError("uploaded batch mismatch")
+    return record["id"]
+
+
+def cnb(endpoint, *, body=None, params=None):
+    response = requests.request("GET" if body is None else "POST",
+                                f"https://api.cnb.cool/{MIRROR}/-/{endpoint}",
+                                headers={"Authorization": "Bearer " + os.environ["CNB_BUILD_TOKEN"],
+                                         "Accept": "application/json"},
+                                params=params, json=body, allow_redirects=False, timeout=35)
+    response.raise_for_status()
+    return response.json()
+
+
+def processing(state, save):
+    """Persist intent before POST. Reconcile ambiguous responses without another POST."""
+    origin = state["origin"]
+    commit = origin["producer"]
+    runs = state.setdefault("runs", [])
+    if not runs or runs[-1].get("failed"):
+        if len(runs) > RETRIES:
+            return "quarantined"
+        if cnb("git/branches/main")["commit"]["sha"] != commit:
+            raise ValueError("CNB main has not converged to producer")
+        title = f"aws-laptops {origin['period']} {origin['sha256'][:24]} {len(runs) + 1}"
+        runs.append({"title": title})
+        save()
+        response = cnb("build/start", body={
+            "branch": "main", "sha": commit, "event": "api_trigger", "title": title,
+            "sync": "false", "env": {"AWS_RAW_ID": str(state["draft"]), "AWS_RAW_SHA256": origin["sha256"],
+                                      "AWS_RAW_PERIOD": origin["period"], "AWS_PRODUCER_SHA": commit}})
+        if response.get("success") is True and response.get("sn"):
+            runs[-1]["sn"] = response["sn"]
+            save()
+        return "pending"
+    run = runs[-1]
+    rows = cnb("build/logs", params={"sha": commit, "event": "api_trigger",
+                                      "title": run["title"], "page_size": 30})["data"]
+    matches = [row["sn"] for row in rows if row["title"] == run["title"] and row["sha"] == commit
+               and row["event"] == "api_trigger" and row["slug"] == MIRROR
+               and row["sourceRef"] in ("main", "refs/heads/main")]
+    if (len(matches) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", matches[0])
+            or run.get("sn", matches[0]) != matches[0]):
+        raise ValueError("unconfirmed CNB dispatch, automatic redispatch blocked")
+    run["sn"] = matches[0]
+    save()
+    result = cnb("build/status/" + run["sn"])
+    if result["status"] in ("error", "failed", "cancel", "canceled"):
+        run["failed"] = True
+        save()
+        return "quarantined" if len(runs) > RETRIES else "retry"
+    if result["status"] != "success":
+        return "pending"
+    if not any(p["status"] == "success" and any(
+            s["name"] == "线上验收" and s["status"] == "success" for s in p["stages"])
+            for p in result["pipelinesStatus"].values()):
+        raise ValueError("missing successful hosted readback")
+    return "verify"
+
+
+def readback(origin):
+    expected = None
+    for site in SITES:
+        def read(name):
+            response = requests.get(f"https://{site}/data/{name}", params={"check": time.time_ns()},
+                                    headers={"Cache-Control": "no-cache"}, timeout=35, allow_redirects=False)
+            if response.status_code != 200:
+                raise ValueError(f"{site} unavailable")
+            return response.content
+
+        raw = read("manifest.json")
+        manifest = json.loads(raw)
+        if manifest.get("aws") != origin or (expected is not None and expected != raw):
+            raise ValueError(f"{site} manifest mismatch")
+        expected = raw
+        data = read("latest.json")
+        if (digest(data) != manifest["latestSha256"] or len(json.loads(data)["items"]) != manifest["rowCount"]
+                or manifest["rowCount"] < 50):
+            raise ValueError(f"{site} payload mismatch")
+
+
+def tick(directory, now, commit):
+    ledger = directory / "state.json"
+    state = json.loads(ledger.read_bytes()) if ledger.exists() else {}
+    cycle = period(now)
+    if state.get("phase") in {"accepted", "quarantined"}:
+        if state.get("failures", 0) >= 2:
+            raise RuntimeError("two failed batches, circuit open")
+        if cycle <= state["period"]:
+            return state["phase"]
+        state = {"failures": state.get("failures", 0)}
+    state.setdefault("started", now.isoformat())
+    state.setdefault("period", cycle)
+    state.setdefault("commit", commit)
+    if commit != state["commit"] or not re.fullmatch("[a-f0-9]{40}", commit):
+        raise ValueError("pending batch requires its installed revision")
+    cycle = state["period"]
+    folder = directory / cycle
+    folder.mkdir(mode=0o700, exist_ok=True)
+    path, cache = folder / ASSET, directory / "accepted.json"
+
+    def save():
+        atomic(ledger, state)
+
+    def finish(phase):
+        state["phase"] = phase
+        if phase == "quarantined":
+            state["failures"] = state.get("failures", 0) + 1
+        save()
+        atomic(folder / "receipt.json", state)
+        return phase
+
+    if not path.exists():
+        if shutil.disk_usage(directory).free < 256 * 1024 * 1024:
+            raise RuntimeError("low free space")
+        if state.get("attempts", 0) < 2:
+            state["attempts"] = state.get("attempts", 0) + 1
+            save()
+            collect(folder, cache)
+            state["completed_attempt"] = state["attempts"]
+            save()
+        if state.get("completed_attempt") != state["attempts"]:
+            return finish("quarantined")
+        sources = {s: json.loads((folder / (s + ".json")).read_bytes())
+                   for s in HOSTS if (folder / (s + ".json")).exists()}
+        failed = {s: "incomplete" for s in HOSTS if s not in sources}
+        if failed and state["attempts"] < 2:
+            return "retry"
+        if not sources:
+            return finish("quarantined")
+        atomic(path, {"schema": 1, "commit": commit, "period": cycle, "started": state["started"],
+                      "sources": sources, "failed": failed})
+    data = path.read_bytes()
+    sha = digest(data)
+    batch = check_batch(data, sha, cycle, commit)
+    origin = lineage(batch, sha)
+    if state.setdefault("origin", origin) != origin:
+        raise ValueError("frozen snapshot changed")
+    if "draft" not in state:
+        save()
+        token = subprocess.check_output(["gh", "auth", "token", "--hostname", "github.com"],
+                                        text=True, timeout=15).strip()
+        api = GitHub(REPO, token)
+        if api.request("GET", "/commits/main")["sha"] != commit:
+            raise ValueError("producer not at GitHub main")
+        state["draft"] = upload(api, path, origin)
+        save()
+    for _ in range(90):
+        phase = processing(state, save)
+        if phase == "verify":
+            readback(origin)
+            previous = json.loads(cache.read_bytes()) if cache.exists() else {}
+            atomic(cache, {**previous, **batch["sources"]})
+            state["failures"] = 0
+            return finish("accepted")
+        if phase == "quarantined":
+            return finish(phase)
+        if phase == "retry":
+            return phase
+        time.sleep(20)
+    return "pending"
+
+
+def main():
+    import fcntl
+
+    if Path("/sys/class/dmi/id/sys_vendor").read_text().strip() != "Amazon EC2":
+        raise RuntimeError("AWS host required")
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = tick(STATE, datetime.now(timezone.utc), (ROOT / "REVISION").read_text().strip())
+        print("laptop batch", result)
+        return 1 if result == "quarantined" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

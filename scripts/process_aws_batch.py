@@ -1,0 +1,119 @@
+"""Process one immutable AWS snapshot in CNB. No crawler network access here."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+from scripts.aws_batch import ASSET, HOSTS, MAX_BYTES, REPO, check_batch, check_rows, digest, lineage, tag
+from scripts.download_verified_release import download_assets, select_release
+from scripts.publish_github_release import GitHub
+
+BASE = Path("baseline/laptops-latest.json")
+PRIOR_SITE = Path("/tmp/cnb-verified-baseline-site")
+BASE_TAG = Path("/tmp/cnb-verified-baseline-assets/selected-release.txt")
+DOCS = Path("docs")
+HISTORY = "7ceb6f143046129193aa9af5dc3be6802ba47044"
+HISTORY_SHA = "4cbffa80f39797bcd594c9ce111dda427b608662c11b3320674f59feca8752dc"
+
+
+def archived_zol():
+    """Last pre-reset detail checkpoint. Keep original dates, discard obsolete prices."""
+    url = f"https://raw.githubusercontent.com/{REPO}/{HISTORY}/crawl_state/zol/enriched.jsonl"
+    with urllib.request.urlopen(url, timeout=90) as response:
+        data = response.read(MAX_BYTES + 1)
+    if digest(data) != HISTORY_SHA:
+        raise ValueError("wrong historical ZOL checkpoint")
+    records = [json.loads(line) for line in data.splitlines()]
+    check_rows("ZOL", records, archive=True)
+    return [{**row, "price": None, "checkpoint": HISTORY} for row in records if not row.get("crawl_warning")]
+
+
+def receive(api, directory):
+    release_id, sha = os.environ["AWS_RAW_ID"], os.environ["AWS_RAW_SHA256"]
+    cycle, producer = os.environ["AWS_RAW_PERIOD"], os.environ["AWS_PRODUCER_SHA"]
+    if not re.fullmatch("[1-9][0-9]{0,19}", release_id) or not re.fullmatch("[0-9a-f]{64}", sha):
+        raise ValueError("invalid batch reference")
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != producer:
+        raise ValueError("consumer and producer revisions differ")
+    release = api.request("GET", "/releases/" + release_id)
+    if (release["id"] != int(release_id) or release.get("draft") is not True
+            or release["tag_name"] != tag(cycle, sha) or release["target_commitish"] != producer
+            or len(release["assets"]) != 1 or release["assets"][0]["name"] != ASSET
+            or release["assets"][0]["size"] > MAX_BYTES
+            or release["assets"][0]["digest"] != "sha256:" + sha):
+        raise ValueError("untrusted raw draft or asset")
+    download_assets(api, release, [ASSET], directory)
+    batch = check_batch((directory / ASSET).read_bytes(), sha, cycle, producer)
+    return batch, lineage(batch, sha)
+
+
+def run(script, *args):
+    subprocess.run([sys.executable, "scripts/" + script + ".py", *args], check=True)
+
+
+def process(batch, origin, directory, history=()):
+    inputs = []
+    for name in HOSTS:
+        records = batch["sources"].get(name, [])
+        if name == "ZOL" and history:
+            refreshed = {r["source_url"] for r in records if not r.get("crawl_warning")}
+            records = records + [r for r in history if r["source_url"] not in refreshed]
+        if records:
+            path = directory / (name + ".json")
+            path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+            inputs.append(path)
+    candidate, output = directory / "candidate.json", directory / "latest.json"
+    run("merge_data", *inputs, "--output", candidate, "--rejected-output", directory / "rejected.json",
+        "--min-source-records", "50")
+    if not json.loads(candidate.read_bytes())["items"]:
+        raise ValueError("no eligible observations in this batch")
+    run("preserve_publish_baseline", "--candidate", candidate, "--baseline", BASE, "--output", output)
+    run("verify_publish_superset", "--baseline", BASE, "--candidate", output)
+    run("audit_pages_payload", "--payload", output, "--baseline", BASE)
+    run("prepare_pages_payload", "--input", output, "--docs-dir", DOCS)
+    manifest = DOCS / "data/manifest.json"
+    doc = json.loads(manifest.read_bytes())
+    doc["aws"] = origin
+    if history:
+        doc["zolCheckpoint"] = HISTORY
+    doc["latestSha256"] = digest((DOCS / "data/latest.json").read_bytes())
+    manifest.write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+
+
+def main():
+    token = os.getenv("GITHUB_PAT") or os.getenv("GH_TOKEN") or os.environ["GITHUB_TOKEN"]
+    api = GitHub(REPO, token)
+    with tempfile.TemporaryDirectory() as scratch:
+        directory = Path(scratch)
+        batch, origin = receive(api, directory)
+        print("verified source counts", origin["counts"], "failed", origin["failed"], flush=True)
+        prior = json.loads((PRIOR_SITE / "data/manifest.json").read_bytes())
+        previous = prior.get("aws", {})
+        baseline_tag = BASE_TAG.read_text().strip()
+        output_tag = "cnb-data-" + tag(origin["period"], origin["sha256"])
+        replay = origin == previous and baseline_tag == output_tag
+        if replay:
+            # A mirror may have failed after the immutable primary release was published.
+            shutil.copytree(PRIOR_SITE, DOCS, dirs_exist_ok=True)
+        else:
+            if previous.get("period", "") >= origin["period"]:
+                raise ValueError("refusing stale or conflicting period")
+            process(batch, origin, directory, archived_zol() if not previous else ())
+        if select_release(api, allow_legacy=False)["tag_name"] != baseline_tag:
+            raise ValueError("baseline changed during processing")
+        if replay:
+            api.request("POST", "/actions/workflows/cnb-pages.yml/dispatches",
+                        {"ref": "main", "inputs": {"release_tag": output_tag}})
+        else:
+            run("publish_github_release", "--site-dir", DOCS, "--repo", REPO, "--tag", output_tag,
+                "--workflow", "cnb-pages.yml")
+
+
+if __name__ == "__main__":
+    main()

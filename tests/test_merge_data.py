@@ -29,6 +29,7 @@ def test_small_screen_numpad_needs_official_verification():
 
     small = {
         "title": "Redmi Book 14 2024",
+        "cpu": "Intel Core Ultra 5 125H",
         "screen_size": 14.0,
         "numeric_keypad": True,
         "keyboard_backlight": True,

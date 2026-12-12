@@ -9,25 +9,42 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts.merge_data import build_payload, load_records, meets_publish_requirements, merge_records
+    from scripts.merge_data import (build_identity_key, build_payload, compatible_sku,
+                                    meets_publish_requirements, merge_records)
 except ModuleNotFoundError:
-    from merge_data import build_payload, load_records, meets_publish_requirements, merge_records
+    from merge_data import (build_identity_key, build_payload, compatible_sku,
+                            meets_publish_requirements, merge_records)
 
 
 def preserve(candidate: dict[str, Any], baseline: dict[str, Any] | None) -> dict[str, Any]:
     candidate_items = candidate.get("items", [])
     baseline_items = (baseline or {}).get("items", [])
+    # Preserve earlier source links on an exact SKU refresh, never its eligibility flags.
+    # Require a shared canonical product identity AND the same source-specific URL.
+    links = {(build_identity_key(row), source, url): row for row in baseline_items
+             for source, url in row.get("source_urls", {}).items() if url}
+    for item in candidate_items:
+        if not meets_publish_requirements(item)[0]:
+            continue
+        key = build_identity_key(item)
+        for source, url in list(item.get("source_urls", {}).items()):
+            previous = links.get((key, source, url))
+            if previous and compatible_sku(previous, item):
+                for peer, link in previous["source_urls"].items():
+                    if link and peer in previous["atomic_source_names"]:
+                        item["source_urls"].setdefault(peer, link)
+                item["atomic_source_names"] = sorted(set(item["atomic_source_names"]) | set(item["source_urls"]))
     # 新候选已覆盖同 source_url 的产品时，旧基线记录不保留
     # （同产品新旧字段差异会导致 identity 不同而并存——如机械师旧空壳 + 新规格）
     candidate_urls = {
-        str(item.get("source_url") or item.get("source_product_id") or "")
+        str(item["source_url"])
         for item in candidate_items
-        if item.get("source_url") or item.get("source_product_id")
+        if item.get("source_url")
     }
     eligible_baseline = [
         item for item in baseline_items
         if meets_publish_requirements(item)[0]
-        and str(item.get("source_url") or item.get("source_product_id") or "") not in candidate_urls
+        and str(item.get("source_url") or "") not in candidate_urls
     ]
     merged, rejected = merge_records([*candidate_items, *eligible_baseline])
     payload = build_payload(merged, rejected)

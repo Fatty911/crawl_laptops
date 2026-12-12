@@ -328,13 +328,13 @@ def canonical_model_family(record: dict[str, Any]) -> str:
             # 机械师官网 SKU 标题剥离 SKU 配置词（CPU/GPU 代号、配色、版本词）
             _sku_tokens = (
                 "R[579]", "U[3579]", "i[3579]", "13代", "11代", "202[3-6]款?",
-                "\d{3,4}(?:Ti)?", "星釉白", "星釉黑", "新", "Pro", "Air", "Plus", "Max",
+                r"\d{3,4}(?:Ti)?", "星釉白", "星釉黑", "新", "Pro", "Air", "Plus", "Max",
             )
             _prev = None
             while _prev != text:
                 _prev = text
                 for _tok in _sku_tokens:
-                    _pat = "\s+" + _tok + "[" + chr(92) + "s" + chr(92) + "u3000]*"
+                    _pat = r"\s+" + _tok + r"[\s\u3000]*"
                     text = re.sub(_pat, " ", text)
             text = text.strip()
 
@@ -465,7 +465,7 @@ def classify_cpu_voltage(cpu: Any) -> str:
         if re.search(rf"{re.escape(suffix)}(?:\b|$)", model):
             return "low_power"
     for suffix in PERFORMANCE_SUFFIXES:
-        if re.search(rf"{re.escape(suffix)}(?:\b|$)", model):
+        if re.search(rf"\d{{3,5}}{re.escape(suffix)}$", model):
             return "high_performance" if suffix in {"HX", "HK"} else "standard_performance"
     if re.search(
         r"(?<![A-Z0-9])I[3579][-\s]?\d{4,5}(?:KS|KF|K|F)\b", model
@@ -521,9 +521,7 @@ def _desktop_cpu_has_portable_product_form(record: dict[str, Any]) -> bool:
 
 
 def _record_cpu_voltage(record: dict[str, Any]) -> str:
-    voltage = record.get("cpu_voltage_type") or classify_cpu_voltage(
-        record.get("cpu")
-    )
+    voltage = classify_cpu_voltage(record.get("cpu"))
     if voltage != "unknown":
         return str(voltage)
     evidence = record.get("evidence")
@@ -539,17 +537,18 @@ def _record_cpu_voltage(record: dict[str, Any]) -> str:
     return "unknown"
 
 
+def _confirmed_keyboard(record, field):
+    evidence = record.get("evidence") or {}
+    return (_coerce_bool(record.get(field)) is True
+            and (field not in evidence or bool(evidence[field] or evidence.get(field + "_fact")))
+            and "弱证据" not in str(evidence.get(field, "")))
+
+
 def meets_publish_requirements(record: dict[str, Any]) -> tuple[bool, list[str]]:
     reasons: list[str] = []
-    _srcs = atomic_sources(record)
-    # ZOL×PConline 多源匹配豁免：用户要求"ZOL和PConline(未验证键盘)匹配率高就行"——
-    # 匹配上的多源记录键盘未验证不阻断发布（前端标注 PConline(未验证键盘)）。
-    # 单源/其它组合仍按原规则（键盘必须确认）。
-    _zol_pcl_multi = {"ZOL", "PConline"}.issubset(_srcs)
-    if _coerce_bool(record.get("numeric_keypad")) is not True and not _zol_pcl_multi:
-        reasons.append("numeric_keypad_not_confirmed")
-    if _coerce_bool(record.get("keyboard_backlight")) is not True and not _zol_pcl_multi:
-        reasons.append("keyboard_backlight_not_confirmed")
+    for field in ("numeric_keypad", "keyboard_backlight"):
+        if not _confirmed_keyboard(record, field):
+            reasons.append(field + "_not_confirmed")
     # Machinike 硬性字段：CPU 必须含具体型号（如 i9-13900HX，非家族词 i9）——
     # 用户要求"CPU 型号必须存在"；无具体型号的记录不发布
     if "Machinike" in atomic_sources(record):
@@ -589,11 +588,9 @@ def _quality(value: Any) -> int:
 
 
 def _merged_bool(records: list[dict[str, Any]], field: str) -> bool | None:
-    values = {_coerce_bool(record.get(field)) for record in records}
-    values.discard(None)
-    if False in values:
+    if any(_coerce_bool(row.get(field)) is False for row in records):
         return False
-    return True if True in values else None
+    return True if any(_confirmed_keyboard(row, field) for row in records) else None
 
 
 def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -670,6 +667,14 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
     merged["source_urls"] = source_urls
     merged["source_ranks"] = source_ranks
     merged["source_rank"] = min(source_ranks.values()) if source_ranks else None
+    # Preserve the actual positive observation when another source lacks specs.
+    for field in ("numeric_keypad", "keyboard_backlight"):
+        if merged[field] is True:
+            for row in records:
+                text = (row.get("evidence") or {}).get(field)
+                if text and _confirmed_keyboard(row, field):
+                    evidence[field] = text
+                    break
     merged["evidence"] = evidence
     merged["brand"] = normalize_brand(merged.get("brand"), str(merged.get("title", "")))
     merged["cpu"] = extract_cpu_model(merged.get("cpu"))
@@ -698,13 +703,6 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
     return merged
 
 
-def _cpu_family(cpu_identity: str) -> str:
-    """CPU 家族：amd-r9-7945hx -> amd-r9；amd-r9 -> amd-r9；unknown 兜底。"""
-    value = str(cpu_identity or "").lower()
-    m = re.match(r"(amd-r[3579]|intel-i[3579]|intel-ultra[3579])", value)
-    return m.group(1) if m else "unknown"
-
-
 def _cfg_compatible(a: Any, b: Any) -> bool:
     """配置兼容：同值/一方缺失/差值在容差内视为兼容；否则不兼容（不合并）。"""
     if a is None or b is None:
@@ -716,71 +714,34 @@ def _cfg_compatible(a: Any, b: Any) -> bool:
     return abs(na - nb) <= max(0.05 * max(na, nb), 1.0)
 
 
+def compatible_sku(left, right):
+    if any(not _cfg_compatible(left.get(k), right.get(k)) for k in ("memory_gb", "storage_gb")):
+        return False
+    flags = {_coerce_bool(r.get("dedicated_gpu")) for r in (left, right)}
+    if True in flags and False in flags:
+        return False
+    # Only split on explicit, distinct GPU models, not marketing text.
+    models = [re.search(r"(?:RTX|GTX|RX)\s*\d{3,4}(?:\s*TI)?", str(r.get("gpu", "")), re.I)
+              for r in (left, right)]
+    return not all(models) or len({re.sub(r"\s+", "", m.group().upper()) for m in models}) == 1
+
+
 def merge_records(
     records: Iterable[dict[str, Any]], *, publish_only: bool = True
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    groups: dict[str, list[dict[str, Any]]] = {}
+    # Product IDs are local evidence. Never combine different CPU models or
+    # transfer keyboard facts between conflicting hardware configurations.
+    groups: dict[str, list[list[dict[str, Any]]]] = {}
     for raw in records:
         record = deepcopy(raw)
         record["atomic_source_names"] = atomic_sources(record)
-        # Always derive the cross-source identity from normalized product data.
-        # Crawler IDs and previously supplied keys are source-local evidence only.
-        key = build_identity_key(record)
-        # GPU 维度拆分：同 identity 下集显版/独显版是不同的 SKU（如 ThinkBook 16+
-        # Ultra5 集显版 vs Ultra9 独显版），拆成独立组避免"集显标签+独显型号"矛盾行
-        dg = _coerce_bool(record.get("dedicated_gpu"))
-        gpu_dim = "d" if dg is True else ("i" if dg is False else "?")
-        groups.setdefault(f"{str(key)}#{gpu_dim}", []).append(record)
-
-    # 家族级融合（准确率受控）：按 brand|family|cpu家族 归桶。
-    # 桶内合并规则：
-    #  - 两边都有具体 CPU 型号且不同（8940HX vs 8945HX）→ 不合并（防误并）
-    #  - 任一方为家族级（机械师 R9）→ 合并（该 SKU 本就只标家族）
-    #  - 内存/存储配置冲突（差值>5%）→ 不合并
-    family_groups: dict[str, list[dict[str, Any]]] = {}
-    for key, group in groups.items():
-        merged = merge_group(group)
-        cpu = canonical_cpu_identity(merged)
-        fkey = (
-            f"{_identity_text(normalize_brand(merged.get('brand'), str(merged.get('title',''))))}"
-            f"|{canonical_model_family(merged)}|{_cpu_family(cpu)}"
-        )
-        family_groups.setdefault(fkey, []).append(group)
-
-    final_groups: list[list[dict[str, Any]]] = []
-    for fkey, bucket in family_groups.items():
-        if len(bucket) == 1:
-            final_groups.extend(bucket)
-            continue
-        # 桶内多组：家族级子桶（无具体型号）与同家族的具体型号子桶合并；
-        # 不同具体型号之间（8940HX vs 8945HX）绝不合并（防误并 PConline 独有机型）
-        exact_buckets: dict[str, list[dict[str, Any]]] = {}
-        for group in bucket:
-            merged = merge_group(group)
-            cpu = canonical_cpu_identity(merged)
-            exact_key = cpu if re.search(r"\d{3,5}", cpu) else "family"
-            exact_buckets.setdefault(exact_key, []).append(group)
-        family_sub = exact_buckets.pop("family", [])
-        for exact_key, sub in exact_buckets.items():
-            merged_bucket: list[dict[str, Any]] = []
-            for group in sub:
-                merged_bucket.append(merge_group(group))
-            for fg in family_sub:
-                fm = merge_group(fg)
-                base = merged_bucket[0] if merged_bucket else None
-                if base and (_cfg_compatible(base.get("memory_gb"), fm.get("memory_gb"))
-                             and _cfg_compatible(base.get("storage_gb"), fm.get("storage_gb"))):
-                    merged_bucket.append(fm)
-                else:
-                    final_groups.append([fm])
-            final_groups.append(merged_bucket if merged_bucket else [])
-        # 剩余的家族级子桶（无具体型号子桶可合并时）
-        for fg in family_sub:
-            final_groups.append([merge_group(fg)])
-
-        # 剩余的家族级子桶
-        for fg in family_sub:
-            final_groups.append([merge_group(fg)])
+        variants = groups.setdefault(build_identity_key(record), [])
+        matches = [group for group in variants if all(compatible_sku(record, row) for row in group)]
+        if len(matches) == 1:
+            matches[0].append(record)
+        else:
+            variants.append([record])
+    final_groups = [group for variants in groups.values() for group in variants]
 
     accepted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []

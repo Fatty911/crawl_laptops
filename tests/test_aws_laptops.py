@@ -1,0 +1,181 @@
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sys
+
+import pytest
+import yaml
+
+from scripts import aws_batch as batch, aws_collect as collect, aws_pipeline as pipeline
+from scripts.merge_data import build_payload, meets_publish_requirements, merge_records
+from scripts.preserve_publish_baseline import preserve
+from scripts.verify_publish_superset import main as verify
+
+NOW = datetime(2026, 12, 12, tzinfo=timezone.utc)
+COMMIT = "a" * 40
+
+
+def rows(source="ZOL", count=50):
+    return [dict(source=source, source_rank=i, title=f"Notebook {i}", model=f"Notebook {i}",
+                 source_product_id=str(i), source_url=f"https://{batch.HOSTS[source]}/product/{i}",
+                 atomic_source_names=[source], cpu="i9-14900HX", numeric_keypad=True,
+                 keyboard_backlight=True, fetched_at=NOW.isoformat(), evidence={"cpu": "i9-14900HX"})
+            for i in range(1, count + 1)]
+
+
+def snapshot():
+    return dict(period="20261201", started=NOW.isoformat(), schema=1, commit=COMMIT,
+                sources={"ZOL": rows()}, failed={"JD": "incomplete", "PConline": "incomplete"})
+
+
+def test_schedule_and_sole_collector():
+    for date, before, after in [("2026-12-15", "20261201", "20261216"),
+                                ("2026-12-31", "20261216", "20270101")]:
+        at = datetime.fromisoformat(date + "T18:30:00+00:00")
+        assert batch.period(at - timedelta(seconds=1)) == before
+        assert batch.period(at) == after
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.safe_load((root / ".cnb.yml").read_text(encoding="utf8"))["main"]
+    assert not any("crontab" in event for event in workflow)
+    stages = str(workflow["api_trigger"])
+    assert "scripts.process_aws_batch" in stages and "scripts/crawl_" not in stages
+    assert "01,16 02:30:00 Asia/Shanghai" in (root / "deploy/crawl-laptops.timer").read_text()
+
+
+def test_raw_integrity_and_minimum():
+    data = json.dumps(snapshot()).encode()
+    assert batch.check_batch(data, batch.digest(data), "20261201", COMMIT) == snapshot()
+    for content, sha, cycle, producer in [(data + b" ", batch.digest(data), "20261201", COMMIT),
+                                          (data, batch.digest(data), "20261216", COMMIT),
+                                          (data, batch.digest(data), "20261201", "b" * 40)]:
+        with pytest.raises(ValueError):
+            batch.check_batch(content, sha, cycle, producer)
+    for bad in [rows()[:49], rows("JD"), rows()[:49] + rows()[:1],
+                rows()[:49] + [dict(rows()[-1], atomic_source_names=["JD", "ZOL"])]]:
+        with pytest.raises(ValueError):
+            batch.check_rows("ZOL", bad)
+
+
+def test_proxy_fails_closed():
+    cfg = {"mode": "rule", "mixed-port": 17890}
+    rules = [{"type": "Match", "proxy": "CRAWL"}]
+    group = {"type": "LoadBalance", "emptyFallback": "REJECT", "all": ["a", "b"]}
+    pool = {"proxies": [{"name": n, "type": "Vless", "alive": True} for n in group["all"]]}
+    assert collect.validate_live(cfg, rules, group, pool) == 2
+    for args in [(dict(cfg, mode="direct"), rules, group, pool), (cfg, [], group, pool),
+                 (cfg, rules, dict(group, emptyFallback="DIRECT"), pool),
+                 (cfg, rules, dict(group, all=["a", "b", "DIRECT"]), pool),
+                 (cfg, rules, group, {"proxies": pool["proxies"][:1]})]:
+        with pytest.raises(collect.ProxyError):
+            collect.validate_live(*args)
+    with collect.session_for("https://www.jd.com/") as session:
+        assert not session.trust_env and session.headers["Connection"] == "close"
+        assert session.proxies == {"http": collect.PROXY, "https": collect.PROXY}
+
+
+def test_incremental_refresh():
+    previous = rows()[0]
+    card = {k: previous[k] for k in ("title", "source", "source_product_id", "source_url")}
+    updated = collect.reuse(dict(card, price=99, source_rank=7), previous, NOW + timedelta(days=15))
+    assert (updated["price"], updated["source_rank"], updated["fetched_at"]) == (99, 7, NOW.isoformat())
+    for field in card:
+        assert collect.reuse(dict(card, **{field: "changed"}), previous, NOW) is None
+    assert collect.reuse(card, previous, NOW + timedelta(days=31)) is None
+    assert collect.reuse(card, dict(previous, crawl_warning="unavailable"), NOW) is None
+
+
+def test_dispatch_intent_survives_lost_response(monkeypatch):
+    state = {"origin": batch.lineage(snapshot(), "b" * 64), "draft": 12}
+    calls = []
+
+    def request(path, **kwargs):
+        calls.append(path)
+        if path == "git/branches/main":
+            return {"commit": {"sha": COMMIT}}
+        if path == "build/start":
+            raise TimeoutError()
+        if path == "build/logs":
+            return {"data": []}
+
+    monkeypatch.setattr(pipeline, "cnb", request)
+    with pytest.raises(TimeoutError):
+        pipeline.processing(state, lambda: None)
+    with pytest.raises(ValueError, match="redispatch"):
+        pipeline.processing(state, lambda: None)
+    assert calls.count("build/start") == 1
+
+
+def test_bounded_failures(monkeypatch, tmp_path):
+    state = {"runs": [{"failed": True}] * 3, "origin": {"producer": COMMIT}}
+    assert pipeline.processing(state, lambda: None) == "quarantined"
+    monkeypatch.setattr(pipeline, "collect", lambda *_: None)
+    for now in (NOW, NOW + timedelta(days=15)):
+        assert pipeline.tick(tmp_path, now, COMMIT) == "retry"
+        assert pipeline.tick(tmp_path, now, COMMIT) == "quarantined"
+    with pytest.raises(RuntimeError, match="circuit open"):
+        pipeline.tick(tmp_path, NOW + timedelta(days=31), COMMIT)
+    assert not (tmp_path / "accepted.json").exists()
+
+
+def test_accepted_only_after_readback(monkeypatch, tmp_path):
+    collected = []
+
+    def produce(folder, cache):
+        collected.append(folder)
+        for source in batch.HOSTS:
+            batch.atomic(folder / (source + ".json"), rows(source))
+
+    class Api:
+        def __init__(self, *args):
+            pass
+
+        def request(self, *args):
+            return {"sha": COMMIT}
+
+    monkeypatch.setattr(pipeline, "collect", produce)
+    monkeypatch.setattr(pipeline.subprocess, "check_output", lambda *a, **k: "placeholder")
+    monkeypatch.setattr(pipeline, "GitHub", Api)
+    monkeypatch.setattr(pipeline, "upload", lambda *a: 3)
+    monkeypatch.setattr(pipeline, "processing", lambda *a: "verify")
+    monkeypatch.setattr(pipeline, "readback", lambda *a: pytest.fail("stale"))
+    with pytest.raises(pytest.fail.Exception):
+        pipeline.tick(tmp_path, NOW, COMMIT)
+    assert not (tmp_path / "accepted.json").exists()
+    monkeypatch.setattr(pipeline, "readback", lambda *a: None)
+    assert pipeline.tick(tmp_path, NOW, COMMIT) == "accepted"
+    assert pipeline.tick(tmp_path, NOW, COMMIT) == "accepted"
+    assert len(collected) == 1
+    assert set(json.loads((tmp_path / "accepted.json").read_bytes())) == set(batch.HOSTS)
+
+
+@pytest.mark.parametrize("patch", [{"cpu": "i3-10110U"}, {"cpu": "N100"}, {"cpu": ""},
+                                   {"numeric_keypad": None}, {"keyboard_backlight": False},
+                                   {"evidence": {"numeric_keypad": "类目弱证据"}}])
+def test_no_preset_or_source_count_exemption(patch):
+    item = {**rows()[0], "cpu_voltage_type": "standard_performance",
+            "atomic_source_names": ["ZOL", "PConline"], **patch}
+    assert not meets_publish_requirements(item)[0]
+    assert not merge_records([item])[0]
+
+
+def test_conflicting_configurations_do_not_exchange_evidence():
+    row = rows()[0]
+    result, rejected = merge_records([dict(row, memory_gb=16, numeric_keypad=None),
+                                      dict(row, memory_gb=32, keyboard_backlight=None)])
+    assert not result and len(rejected) == 2
+    result, _ = merge_records([dict(row, gpu="RTX 5060"), dict(row, gpu="RTX 5090")])
+    assert len(result) == 2
+
+
+def test_preserve_links_only_on_exact_sku_and_guard_absolute_count(tmp_path, monkeypatch):
+    current = build_payload(*merge_records(rows()[:1]))
+    old = dict(current["items"][0], numeric_keypad=None, atomic_source_names=["JD", "ZOL"],
+               source_urls={"JD": "https://item.jd.com/1", "ZOL": rows()[0]["source_url"]})
+    baseline = {"items": [old, rows()[1]]}
+    kept = preserve(current, baseline)
+    assert kept["count"] == 2 and kept["items"][0]["atomic_source_names"] == ["JD", "ZOL"]
+    for key, payload in (("old", baseline), ("new", current)):
+        (tmp_path / key).write_text(json.dumps(payload))
+    monkeypatch.setattr(sys, "argv", ["verify", "--baseline", str(tmp_path / "old"),
+                                     "--candidate", str(tmp_path / "new")])
+    assert verify() != 0

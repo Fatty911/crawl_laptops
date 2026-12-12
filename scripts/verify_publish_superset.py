@@ -38,17 +38,21 @@ def main() -> int:
         return 0
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     candidate = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
+    baseline_count = len(baseline["items"])
+    if len(candidate["items"]) < baseline_count:
+        print("publish shrink detected: total row count regressed", file=sys.stderr)
+        return 2
     missing = identities(baseline, eligible_only=True) - identities(candidate)
     if missing:
         # 豁免：同 source_url 被候选新记录覆盖的旧记录（数据升级——如机械师空壳→完整规格，
         # identity 因 CPU/屏幕字段变化而不同，但产品仍在）不算回归
         candidate_urls = {
-            str(item.get("source_url") or item.get("source_product_id") or "")
+            str(item.get("source_url") or "")
             for item in candidate.get("items", [])
         }
         covered = set()
         for item in baseline.get("items", []):
-            url = str(item.get("source_url") or item.get("source_product_id") or "")
+            url = str(item.get("source_url") or "")
             if url and url in candidate_urls:
                 key = build_identity_key(item)
                 if key in missing:
