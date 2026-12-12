@@ -2,10 +2,10 @@
 Description=Semi-monthly laptop collection and pending batch reconciliation
 
 [Timer]
-OnCalendar=*-*-01,16 02:30:00 Asia/Shanghai
-Persistent=true
-OnBootSec=10min
-OnUnitInactiveSec=30min
+OnCalendar=*-*-01,16 10:30:00 Asia/Shanghai
+# Reconcile missed or unfinished cycles only during Beijing daytime.
+OnCalendar=*-*-* 11..16:00,30:00 Asia/Shanghai
+Persistent=false
 AccuracySec=30s
 Unit=crawl-laptops.service
 

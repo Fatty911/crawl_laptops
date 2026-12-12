@@ -13,7 +13,7 @@ import time
 
 import requests
 
-from scripts.aws_batch import (ASSET, HOSTS, REPO, SITES, atomic, check_batch, digest,
+from scripts.aws_batch import (ASSET, BEIJING, HOSTS, REPO, SITES, atomic, check_batch, digest,
                                lineage, period, tag)
 from scripts.aws_collect import PROBE, ProxyError, check_live
 from scripts.aws_mihomo import UNIT
@@ -159,6 +159,9 @@ def readback(origin):
 
 
 def tick(directory, now, commit):
+    local = now.astimezone(BEIJING)
+    if not (10, 30) <= (local.hour, local.minute) < (17, 0):
+        return "outside Beijing daytime"
     ledger = directory / "state.json"
     state = json.loads(ledger.read_bytes()) if ledger.exists() else {}
     cycle = period(now)

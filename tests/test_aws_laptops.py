@@ -12,7 +12,7 @@ from scripts.merge_data import build_payload, meets_publish_requirements, merge_
 from scripts.preserve_publish_baseline import preserve
 from scripts.verify_publish_superset import main as verify
 
-NOW = datetime(2026, 12, 12, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 12, 3, tzinfo=timezone.utc)
 COMMIT = "a" * 40
 
 
@@ -30,9 +30,9 @@ def snapshot():
 
 
 def test_schedule_and_sole_collector():
-    for date, before, after in [("2026-12-15", "20261201", "20261216"),
-                                ("2026-12-31", "20261216", "20270101")]:
-        at = datetime.fromisoformat(date + "T18:30:00+00:00")
+    for date, before, after in [("2026-12-16", "20261201", "20261216"),
+                                ("2027-01-01", "20261216", "20270101")]:
+        at = datetime.fromisoformat(date + "T10:30:00+08:00")
         assert batch.period(at - timedelta(seconds=1)) == before
         assert batch.period(at) == after
     root = Path(__file__).resolve().parents[1]
@@ -40,7 +40,25 @@ def test_schedule_and_sole_collector():
     assert not any("crontab" in event for event in workflow)
     stages = str(workflow["api_trigger"])
     assert "scripts.process_aws_batch" in stages and "scripts/crawl_" not in stages
-    assert "01,16 02:30:00 Asia/Shanghai" in (root / "deploy/crawl-laptops.timer").read_text()
+    timer = (root / "deploy/crawl-laptops.timer").read_text()
+    assert "01,16 10:30:00 Asia/Shanghai" in timer
+    assert "11..16:00,30:00 Asia/Shanghai" in timer
+    assert "Persistent=true" not in timer and "OnBootSec" not in timer and "OnUnitInactiveSec" not in timer
+
+
+@pytest.mark.parametrize("clock", ["02:30", "10:29", "17:00", "23:59"])
+def test_night_boot_and_delayed_retry_cannot_start_collection(tmp_path, clock):
+    at = datetime.fromisoformat(f"2026-12-16T{clock}:00+08:00")
+    assert pipeline.tick(tmp_path, at, COMMIT) == "outside Beijing daytime"
+    assert not list(tmp_path.iterdir())
+
+
+def test_daytime_start_and_catch_up(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(pipeline, "collect", lambda folder, cache: started.append(folder.name))
+    for when in ("2026-12-16T10:30:00+08:00", "2026-12-17T16:30:00+08:00"):
+        pipeline.tick(tmp_path, datetime.fromisoformat(when), COMMIT)
+    assert started == ["20261216", "20261216"]
 
 
 def test_raw_integrity_and_minimum():

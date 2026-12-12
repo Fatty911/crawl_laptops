@@ -20,7 +20,7 @@ ENCODING = dict(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow
 
 def period(now):
     """Most recent scheduled start, including catch-up after downtime."""
-    day = now.astimezone(BEIJING) - timedelta(hours=2, minutes=30)
+    day = now.astimezone(BEIJING) - timedelta(hours=10, minutes=30)
     return day.replace(day=16 if day.day >= 16 else 1).strftime("%Y%m%d")
 
 
