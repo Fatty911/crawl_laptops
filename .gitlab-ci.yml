@@ -1,0 +1,12 @@
+workflow:
+  name: 'laptop-$LAPTOP_TICKET'
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true" && $LAPTOP_TICKET && $LAPTOP_INPUT'
+    - when: never
+
+process_laptop_batch:
+  image: python:3.12
+  timeout: 12 minutes
+  script:
+    - python -m pip install --disable-pip-version-check -r requirements.txt
+    - python -m scripts.hosted_processor gitlab

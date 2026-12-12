@@ -234,7 +234,7 @@ def test_accepted_only_after_readback(monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline, "GitHub", Api)
     monkeypatch.setattr(pipeline, "cnb", lambda *a: {"commit": Api().request()})
     monkeypatch.setattr(pipeline, "upload", lambda *a: 3)
-    monkeypatch.setattr(pipeline, "processing", lambda *a: "verify")
+    monkeypatch.setattr(pipeline, "hosted_delivery", lambda *a: "verify")
     monkeypatch.setattr(pipeline, "readback", lambda *a: pytest.fail("stale"))
     with pytest.raises(pytest.fail.Exception):
         pipeline.tick(tmp_path, NOW, COMMIT)

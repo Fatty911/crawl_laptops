@@ -1,0 +1,39 @@
+name: Process verified AWS laptop batch
+run-name: laptop-${{ inputs.ticket }}
+on:
+  workflow_dispatch:
+    inputs:
+      ticket:
+        required: true
+        type: string
+      input_sha:
+        required: true
+        type: string
+      exchange:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  process:
+    if: github.repository == 'Fatty911/crawl_laptops' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@main
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@main
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - name: Merge, audit and return private candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAPTOP_TICKET: ${{ inputs.ticket }}
+          LAPTOP_INPUT: ${{ inputs.input_sha }}
+          LAPTOP_EXCHANGE: ${{ inputs.exchange }}
+        run: python -m scripts.hosted_processor github

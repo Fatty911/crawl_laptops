@@ -5,6 +5,7 @@ import io
 import json
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 import zipfile
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,20 +15,41 @@ FILES = {"index.html": "text/html", "style.css": "text/css", "app.js": "text/jav
          "data/filter_conditions.json": "application/json"}
 cache = {}
 expires = 0
+MIRROR = "https://nbs2.jiucai.eu.org/"
+
+
+def mirror_files():
+    def fetch(name):
+        with urllib.request.urlopen(MIRROR + ("" if name == "index.html" else name), timeout=8) as response:
+            if not response.geturl().startswith(MIRROR):
+                raise ValueError("unexpected mirror redirect")
+            data = response.read((8 << 20) + 1)
+            if len(data) > 8 << 20:
+                raise ValueError("oversized mirror asset")
+            return data
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return dict(zip(FILES, pool.map(fetch, FILES)))
 
 
 def assets():
     global cache, expires
     if time.monotonic() >= expires:
-        with urllib.request.urlopen(BASE + "verified-site.zip", timeout=15) as response:
-            data = response.read(8 << 20)
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            if sum(i.file_size for i in archive.infolist()) > 24 << 20:
-                raise ValueError("oversized archive")
-            files = {k: archive.read(k) for k in FILES}
+        try:
+            with urllib.request.urlopen(BASE + "verified-site.zip", timeout=10) as response:
+                data = response.read(8 << 20)
+        except OSError:
+            files = mirror_files()
+        else:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                if sum(i.file_size for i in archive.infolist()) > 24 << 20:
+                    raise ValueError("oversized archive")
+                files = {k: archive.read(k) for k in FILES}
         manifest = json.loads(files["data/manifest.json"])
         if hashlib.sha256(files["data/latest.json"]).hexdigest() != manifest["latestSha256"]:
             raise ValueError("payload mismatch")
+        if "assetHashes" in manifest and manifest["assetHashes"] != {
+                k: hashlib.sha256(v).hexdigest() for k, v in files.items() if k != "data/manifest.json"}:
+            raise ValueError("inconsistent mirror assets")
         cache = files
         expires = time.monotonic() + 45
     return cache

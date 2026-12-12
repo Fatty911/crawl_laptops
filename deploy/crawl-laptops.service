@@ -6,14 +6,15 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/crawl-laptops
-EnvironmentFile=/etc/crawl-laptops/dispatch.env
+EnvironmentFile=-/etc/crawl-laptops/dispatch.env
+EnvironmentFile=-/etc/crawl-laptops/processors.env
 Environment=GH_CONFIG_DIR=/run/crawl-laptops-gh
 BindReadOnlyPaths=/root/.config/gh:/run/crawl-laptops-gh
 ExecStart=/usr/bin/python3 -B -m scripts.aws_pipeline
 StateDirectory=crawl-laptops
 StateDirectoryMode=0700
 UMask=0077
-TimeoutStartSec=105min
+TimeoutStartSec=125min
 MemoryMax=384M
 TasksMax=32
 NoNewPrivileges=yes

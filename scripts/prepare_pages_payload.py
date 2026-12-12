@@ -33,7 +33,7 @@ def enrich_display(payload):
             if (old and old["title"] == item.get("title") and (old.get("price") or 0) > 0
                     and "ZOL" in item["atomic_source_names"]):
                 item["historical_price"] = old["price"]
-    if os.getenv("GITHUB_ACTIONS") == "true" or not payload.get("frontendUpdatedAt"):
+    if (os.getenv("GITHUB_ACTIONS") == "true" and not os.getenv("LAPTOP_TICKET")) or not payload.get("frontendUpdatedAt"):
         payload["frontendUpdatedAt"] = subprocess.check_output(
             ["git", "log", "-1", "--format=%cI", "--", "docs/app.js", "docs/index.html", "docs/style.css"],
             cwd=root, text=True).strip()

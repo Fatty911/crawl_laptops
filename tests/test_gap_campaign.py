@@ -76,7 +76,7 @@ def test_gap_separate_ledger_bound_to_actual_day_and_source(tmp_path, monkeypatc
         "request": lambda *_: {"sha": SHA, "commit": {"tree": {"sha": SHA}}}})())
     monkeypatch.setattr(pipeline, "cnb", lambda *_: {"commit": {"sha": SHA, "commit": {"tree": {"sha": SHA}}}})
     monkeypatch.setattr(pipeline, "upload", lambda *_: 5)
-    monkeypatch.setattr(pipeline, "processing", lambda *_: "verify")
+    monkeypatch.setattr(pipeline, "hosted_delivery", lambda *_: "verify")
     monkeypatch.setattr(pipeline, "readback", lambda *_: {"multi_after": 28})
     assert pipeline.scheduled_tick(tmp_path, at(), SHA) == "retry"
     assert pipeline.scheduled_tick(tmp_path, at(13, "11:30"), SHA) == "accepted"

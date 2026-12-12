@@ -1,4 +1,4 @@
-"""Semi-monthly source-only producer. All publication decisions belong to CNB."""
+"""Semi-monthly source-only producer. Only hosted CI performs the data processing."""
 
 from datetime import datetime, timezone
 import json
@@ -15,6 +15,8 @@ import requests
 
 from scripts.aws_batch import (ASSET, BEIJING, GAP_DAYS, HOSTS, REPO, SITES, atomic, check_batch, digest,
                                check_rows, lineage, period, tag)
+from scripts import processor_routes as routes
+from scripts.relay_candidate import deliver
 from scripts.aws_collect import PROBE, ProxyError, check_live
 from scripts.aws_mihomo import UNIT
 from scripts.publish_github_release import GitHub
@@ -34,24 +36,18 @@ def freeze_peer_targets(directory):
         if digest(target.read_bytes()) != proof["items"]:
             raise ValueError("changed planning snapshot")
         return proof["payload"]
-    release = github_api().request("GET", "/releases/latest")
-    if release.get("draft") or not release["tag_name"].startswith("cnb-data-"):
-        raise ValueError("unverified planning baseline")
-    expected = {asset["name"]: asset["digest"] for asset in release["assets"]}
-    for host in SITES:
-        try:
-            result = requests.get(f"https://{host}/data/latest.json", timeout=20, allow_redirects=False)
-            if result.status_code != 200 or expected["laptops-latest.json"] != "sha256:" + digest(result.content):
-                continue
-            items = result.json()["items"]
-            if len(items) >= 50:
-                atomic(target, items)
-                sha = digest(result.content)
-                atomic(binding, {"items": digest(target.read_bytes()), "payload": sha})
-                return sha
-        except requests.RequestException:
-            continue
-    raise ValueError("no matching published target snapshot")
+    import io
+    import zipfile
+    _, files = routes.load_baseline(STATE / "baseline")
+    with zipfile.ZipFile(io.BytesIO(files[routes.SITE])) as archive:
+        raw = archive.read("data/latest.json")
+    sha = digest(raw)
+    items = json.loads(raw)["items"]
+    if sha != json.loads(files[routes.MANIFEST])["latestSha256"] or len(items) < 50:
+        raise ValueError("no matching published target snapshot")
+    atomic(target, items)
+    atomic(binding, {"items": digest(target.read_bytes()), "payload": sha})
+    return sha
 
 
 def collect(directory, cache, *, gap=False):
@@ -233,6 +229,32 @@ def readback(origin, sites=SITES):
         return stats
 
 
+def hosted_delivery(folder, state, save):
+    """Persist the input before dispatch. A worker timeout never owns publication."""
+    tree, frontend = (ROOT / "TREE").read_text().strip(), (ROOT / "FRONTEND").read_text().strip()
+    job, sha = routes.freeze(folder, STATE / "baseline", state["commit"], tree, frontend)
+    ledger = state.setdefault("handoff", {})
+    save()
+    for _ in range(90):
+        try:
+            files = routes.advance(folder, ledger, save, job, sha, state["origin"])
+        except routes.Exhausted:
+            return "quarantined"
+        if files is not None:
+            if not deliver(folder, state, save, files, job):
+                return "pending"
+            # Preserve the raw draft for explicit future UI refreshes and replay.
+            if "draft" not in state:
+                try:
+                    state["draft"] = upload(github_api(), folder / ASSET, state["origin"])
+                    save()
+                except routes.ERRORS:
+                    print("raw draft mirror pending, frozen private input retained")
+            return "verify"
+        time.sleep(20)
+    return "pending"
+
+
 def tick(directory, now, commit, *, gap=False):
     local = now.astimezone(BEIJING)
     if not (10, 30) <= (local.hour, local.minute) < (17, 0):
@@ -241,7 +263,11 @@ def tick(directory, now, commit, *, gap=False):
     state = json.loads(ledger.read_bytes()) if ledger.exists() else {}
     cycle = local.strftime("%Y%m%d") if gap else period(now)
     if gap and (cycle not in GAP_DAYS or directory.name != cycle):
-        return "outside gap campaign"
+        # Only previously frozen packets can be completed after their day.
+        if not (state.get("period") == directory.name and directory.name in GAP_DAYS
+                and (directory / ASSET).is_file() and state.get("handoff")):
+            return "outside gap campaign"
+        cycle = directory.name
     if state.get("phase") in {"accepted", "quarantined", "no_candidates"}:
         if state.get("failures", 0) >= 2:
             raise RuntimeError("two failed batches, circuit open")
@@ -328,18 +354,14 @@ def tick(directory, now, commit, *, gap=False):
     origin = lineage(batch, sha)
     if state.setdefault("origin", origin) != origin:
         raise ValueError("frozen snapshot changed")
-    if "draft" not in state:
-        save()
-        api = github_api()
-        github = api.request("GET", "/commits/main")
-        mirror = cnb("git/branches/main")["commit"]
-        if github["sha"] != commit:
-            raise ValueError("producer not at GitHub main")
-        if mirror["commit"]["tree"]["sha"] != github["commit"]["tree"]["sha"]:
-            raise ValueError("CNB and GitHub must have identical Git trees")
-        state["consumer"] = mirror["sha"]
-        state["draft"] = upload(api, path, origin)
-        save()
+    # Already dispatched legacy jobs must finish on their original route.
+    legacy = bool(state.get("runs") or state.get("consumer"))
+    if not legacy:
+        phase = hosted_delivery(folder, state, save)
+        if phase == "quarantined":
+            return finish(phase)
+        if phase != "verify":
+            return phase
     if reconcile:
         run = state["runs"][-1]
         result = build_status(state["consumer"], run, save)
@@ -348,9 +370,15 @@ def tick(directory, now, commit, *, gap=False):
         elif commit != state["commit"]:
             raise ValueError("failed batch requires original producer")
     for _ in range(90):
-        phase = "verify" if state.get("reconciled_primary_from") else processing(state, save)
+        phase = "verify" if not legacy or state.get("reconciled_primary_from") else processing(state, save)
         if phase == "verify":
-            stats = readback(origin)
+            remaining = state.get("pending_sites", [])
+            if remaining:
+                stats = readback(origin, tuple(site for site in SITES if site not in remaining))
+            else:
+                stats = readback(origin)
+            if state.get("published"):
+                routes.cache_delivery(STATE / "baseline", state["published"], folder)
             if gap:
                 state["coverage"] = stats
                 return finish("accepted")
@@ -370,6 +398,18 @@ def scheduled_tick(directory, now, commit):
     """Reserve the semi-monthly cursor. A gap day has a separate immutable snapshot."""
     ledger = directory / "state.json"
     before = json.loads(ledger.read_bytes()) if ledger.exists() else {}
+    local = now.astimezone(BEIJING)
+    today = local.strftime("%Y%m%d")
+    if (10, 30) <= (local.hour, local.minute) < (17, 0):
+        for date in GAP_DAYS:
+            folder = directory / "gaps" / date
+            path = folder / "state.json"
+            if date >= today or not path.exists():
+                continue
+            prior = json.loads(path.read_bytes())
+            if prior.get("handoff") and not prior.get("phase") and (folder / ASSET).is_file():
+                return tick(folder, now, commit, gap=True)
+        recover_mirrors(directory, before, now)
     result = tick(directory, now, commit)
     day = now.astimezone(BEIJING).strftime("%Y%m%d")
     if result != "accepted" or day not in GAP_DAYS:
@@ -380,6 +420,42 @@ def scheduled_tick(directory, now, commit):
     folder = directory / "gaps" / day
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return tick(folder, now, commit, gap=True)
+
+
+def recover_mirrors(directory, primary, now):
+    """Repair only the latest accepted site, never deploy a superseded snapshot."""
+    records = [(primary, directory / "state.json", directory / primary.get("period", ""))]
+    for path in (directory / "gaps").glob("*/state.json"):
+        records.append((json.loads(path.read_bytes()), path, path.parent))
+    accepted = [entry for entry in records if entry[0].get("phase") == "accepted"]
+    if not accepted:
+        return
+    state, ledger, folder = max(accepted, key=lambda entry: entry[0]["period"])
+    if state.get("delivery") != "degraded" or now.timestamp() - state.get("last_repair", 0) < 3600:
+        return
+    if state.get("pending_sites") == [SITES[0]] and "github" not in routes.routes():
+        return
+    state["last_repair"] = now.timestamp()
+    def save():
+        atomic(ledger, state)
+        atomic(folder / "receipt.json", state)
+    save()
+    try:
+        if routes.github().request("GET", "/releases/latest")["tag_name"] != state["published"]:
+            return
+        data = (folder / routes.INPUT).read_bytes()
+        frozen = state["handoff"]
+        if digest(data) != frozen["input"]:
+            return
+        job = json.loads(routes.members(data, {ASSET, routes.SITE, routes.MANIFEST, "job.json"})["job.json"])
+        files = routes.advance(folder, frozen, save, job, frozen["input"], state["origin"])
+        deliver(folder, state, save, files, job)
+    except (*routes.ERRORS, RuntimeError) as error:
+        print("mirror still pending", type(error).__name__)
+    finally:
+        if state.get("pending_sites"):
+            state["delivery"] = "degraded"
+            save()
 
 
 def main():

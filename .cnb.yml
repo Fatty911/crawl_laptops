@@ -1,4 +1,4 @@
-# AWS collects. CNB validates and publishes one exact batch.
+# Scheduled jobs return a private candidate. Explicit display refreshes retain the release path.
 main:
   push:
     - docker:
@@ -74,14 +74,18 @@ main:
         - name: install-deps
           script: |
             set -eu
-            test -n "$AWS_RAW_ID"
-            test -n "$AWS_RAW_SHA256"
-            test -n "$AWS_RAW_PERIOD"
-            test -n "$AWS_PRODUCER_SHA"
+            if [ -z "${LAPTOP_TICKET:-}" ]; then
+              test -n "$AWS_REFRESH_TAG"
+              test -n "$AWS_RAW_ID"
+              test -n "$AWS_RAW_SHA256"
+              test -n "$AWS_RAW_PERIOD"
+              test -n "$AWS_PRODUCER_SHA"
+            fi
             python -m pip install -r requirements.txt
         - name: 获取线上发布基线
           script: |
             set -e
+            if [ -n "${LAPTOP_TICKET:-}" ]; then exit 0; fi
             # 只使用最新完整 immutable CNB Release；下载或校验失败即中止，不退回仓内旧 docs/旧 Pages/空数据。
             rm -rf /tmp/cnb-verified-baseline-assets /tmp/cnb-verified-baseline-site
             python scripts/download_verified_release.py --repo Fatty911/crawl_laptops --no-legacy --dir /tmp/cnb-verified-baseline-assets
@@ -107,11 +111,18 @@ main:
             PY
         - name: 校验AWS批次并合并审计发布
           timeout: 25m
-          script: python -m scripts.process_aws_batch
+          script: |
+            set -e
+            if [ -n "${LAPTOP_TICKET:-}" ]; then
+              python -m scripts.hosted_processor cnb
+            else
+              python -m scripts.process_aws_batch
+            fi
         - name: 发布到Cloudflare Pages
           image: node:22
           script: |
             set -e
+            if [ -n "${LAPTOP_TICKET:-}" ]; then exit 0; fi
             if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
               echo "❌ 未注入 CLOUDFLARE_API_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
               exit 1
@@ -140,6 +151,7 @@ main:
           timeout: 20m
           script: |
             set -e
+            if [ -n "${LAPTOP_TICKET:-}" ]; then exit 0; fi
             python - <<'PY'
             from concurrent.futures import ThreadPoolExecutor
             from scripts.aws_batch import SITES
