@@ -14,10 +14,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-try:
-    from scripts.crawler_utils import clean_catalog_fields
-except ModuleNotFoundError:
-    from crawler_utils import clean_catalog_fields
+if __package__:
+    from .crawler_utils import clean_catalog_fields, keyboard_states, normalize_resolution
+    from .catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
+else:
+    from crawler_utils import clean_catalog_fields, keyboard_states, normalize_resolution
+    from catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
 
 SOURCE_ALIASES = {
     "zol": "ZOL",
@@ -53,6 +55,10 @@ BRAND_ALIASES = {
     "机械革命": "机械革命",
     "机械师": "机械师",
     "apple": "苹果",
+    "colorful": "七彩虹", "hasee": "神舟", "thunderobot": "雷神",
+    "mechrevo": "机械革命", "machenike": "机械师", "thinkbook": "ThinkBook",
+    "七彩虹": "七彩虹", "雷神": "雷神", "神舟": "神舟", "吾空": "吾空",
+    "火影": "火影", "未来人类": "未来人类", "玄派": "玄派",
 }
 
 # JD marketing titles prepend a vendor sub-brand (OMEN/ROG/iGame/来酷) that
@@ -178,68 +184,154 @@ def _title_series_size(title: str) -> tuple[str, str]:
     return text, ""
 
 
-def _normalize_series(text: str) -> str:
-    """系列名归一化：去空格/大小写/常见尺寸与后缀，用于宽松匹配。
+def _compact(text):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or ""))).casefold()
 
-    例：'暗影精灵 Pro 16酷睿版' -> '暗影精灵pro'；'暗影精灵PRO' -> '暗影精灵pro'。
-    """
-    lowered = re.sub(r"\s+", "", str(text or ""), flags=re.I).lower()
-    lowered = re.sub(r"\d+(?:\.\d+)?英?寸?", "", lowered)
-    for tail in ("酷睿版", "锐龙版", "pro", "ultra", "plus", "max", "ai", "游戏本", "商务本"):
-        if lowered.endswith(tail):
-            lowered = lowered[: -len(tail)]
-    return lowered
+
+def _official_scope(title, fact):
+    """Keep model digits and binding qualifiers, including Pro vs Ultra and years."""
+    from urllib.parse import urlsplit
+    sites = {"hp-official": ("www.hpstore.cn", r"惠普(?:\(hp\))?|hp"),
+             "mechrevo-official": ("www.mechrevo.com", r"机械革命|mechrevo")}
+    host, brand = sites.get(fact.get("source"), ("", ""))
+    url = urlsplit(fact.get("page_url", ""))
+    if (not host or url.scheme != "https" or url.netloc != host or url.query or url.fragment
+            or not re.fullmatch(r"/[\w-]+\.html" if host == "www.hpstore.cn" else r"/cn/products/[\w-]+", url.path)):
+        return False
+    model = fact.get("model", "")
+    series = _compact(fact.get("series"))
+    text, size = _title_series_size(title)
+    if not series or not size or size != fact.get("size_inch") or not model:
+        return False
+    if len(fact.get("page_urls", [])) > 1:
+        # Old tables collapsed several product pages. The first URL cannot
+        # vouch for the concatenated keyboard description.
+        return False
+    label = _compact(text).replace("(hp)", "").split("(", 1)[0]
+    if not re.match(brand, label) or not re.search(brand, _compact(model)):
+        return False
+    body = re.sub(r"^(?:" + brand + r")(?:hyperx|omen)?", "", label)
+    if not body.startswith(series) or series not in _compact(model):
+        return False
+    if re.match(r"[0-9a-z]", body[len(series):]) and not re.match(
+            r"(?:pro|ultra|plus|max|air|" + re.escape(size[:-2]) + r"(?!\d))", body[len(series):]):
+        return False
+
+    def qualifiers(name):
+        base = _compact(name).replace("(hp)", "")
+        # Parentheses can denote an edition as well as hardware. Remove only
+        # explicit CPU/GPU identifiers before checking edition tokens.
+        base = re.sub(r"(?:core)?ultrax?[3579]-?\d{3,5}h[xks]?(?:plus)?|rtxpro\d{3,4}", "", base)
+        return re.findall(r"pro|air|max|plus|ultra|slim|neo|lite|mini|se(?![a-z])|"
+                          r"20\d\d(?!\d)|[一二三四五六七八九十\d]+代", base)
+
+    # Product editions can follow the family in Chinese or be parenthesized.
+    # An unspecified family-level fact may be found for inspection, but
+    # bound_keyboard_fact requires every edition marker for publication.
+    title_editions, model_editions = _editions(title), _editions(model)
+    if title_editions and model_editions and title_editions != model_editions:
+        return False
+    if qualifiers(model) != qualifiers(title):
+        return False
+    codes = re.findall(r"\b[a-z]{2}\d{4}[a-z]{2}\b", model, re.I)
+    if codes and not all(code.lower() in _compact(title) for code in codes):
+        return False
+    return True
+
+
+def _editions(name):
+    # Keep every Chinese edition label, even one not yet seen in a catalogue.
+    text = unicodedata.normalize("NFKC", str(name or "")).casefold()
+    text = re.sub(r"(?:第?[一二三四五六七八九十\d]+代|20\d{2}款?|\d+(?:\.\d+)?英?寸)", " ", text)
+    return set(re.findall(r"(?:锐龙|酷睿|英特尔|骁龙|ryzen|amd|intel)(?:\s*pro)?|"
+                          r"[\u4e00-\u9fff]{1,12}版", text))
 
 
 def keyboard_fact_for(title: str, facts: list[dict] | None = None) -> dict | None:
-    """按 系列+尺寸 匹配官网键盘事实。
+    facts = load_keyboard_facts() if facts is None else facts
+    matches = [fact for fact in facts if title and _official_scope(title, fact)]
+    return matches[0] if len(matches) == 1 else None
 
-    匹配规则：归一化后 title 必须包含事实的 series（去空格/大小写/尺寸后缀），
-    尺寸非空时 title 尺寸与事实尺寸一致。返回匹配的事实 dict；无匹配返回 None。
-    """
-    if facts is None:
-        facts = load_keyboard_facts()
-    if not facts or not title:
+
+def bound_keyboard_fact(row, facts=None):
+    fact = keyboard_fact_for(str(row.get("title", "")), facts)
+    if not fact or (row.get("screen_size") and float(row["screen_size"]) != float(fact["size_inch"][:-2])):
         return None
-    text, size = _title_series_size(title)
-    norm_text = _normalize_series(text)
-    best: dict | None = None
-    for fact in facts:
-        series = str(fact.get("series") or "")
-        fact_size = str(fact.get("size_inch") or "")
-        if not series:
-            continue
-        if _normalize_series(series) not in norm_text:
-            continue
-        if fact_size and fact_size != size:
-            continue
-        # 同系列多尺寸：优先精确尺寸命中
-        if best is None or (fact_size and not best.get("size_inch")):
-            best = fact
-    return best
+    if _editions(fact["model"]) != _editions(row.get("title")):
+        return None
+    for field in ("cpu", "gpu", "memory_gb", "storage_gb", "resolution", "refresh_rate"):
+        if fact.get(field) is not None and fact[field] != row.get(field):
+            return None
+    brand = normalize_brand(row.get("brand"))
+    required = {"hp-official": "惠普", "mechrevo-official": "机械革命"}[fact["source"]]
+    if brand and brand != required:
+        return None
+    return fact
+
+
+def verified_keypad(row):
+    proof = row.get("official_keypad") or {}
+    if row.get("official_verified") is not True or not isinstance(proof, dict):
+        return False
+    fact = bound_keyboard_fact(row)
+    return bool(fact and fact.get("numeric_keypad") is True
+                and proof.get("url") == fact["page_url"] and proof.get("text") == fact["keyboard_text"]
+                and keyboard_states(fact["keyboard_text"])["numeric_keypad"] == "yes")
 
 
 def apply_keyboard_facts(merged: dict[str, Any], facts: list[dict] | None = None) -> dict[str, Any]:
-    """merge_group 末尾调用：源证据缺失时用官网事实补 numeric_keypad/backlight。
-
-    只补 None（不覆盖源站证据）；补入时把来源写入 evidence，确保可追溯。
-    """
-    if merged.get("numeric_keypad") is not None and merged.get("keyboard_backlight") is not None:
+    """Only a uniquely scoped, explicit, per-field reading can fill an unknown."""
+    merged.pop("official_verified", None)
+    merged.pop("official_keypad", None)
+    if all(merged.get(key) is not None for key in KEYBOARD) and not (
+            merged.get("screen_size") and float(merged["screen_size"]) <= 15.5):
         return merged
-    fact = keyboard_fact_for(str(merged.get("title", "")), facts)
+    fact = bound_keyboard_fact(merged, facts)
     if not fact:
         return merged
     evidence = merged.setdefault("evidence", {})
-    changed = False
-    for field, key in (("numeric_keypad", "numeric_keypad"), ("keyboard_backlight", "keyboard_backlight")):
-        if merged.get(field) is None and fact.get(field) is not None:
-            merged[field] = fact[field]
-            evidence[f"{field}_fact"] = fact.get("keyboard_text", "")
-            evidence[f"{field}_fact_url"] = fact.get("page_url", "")
-            changed = True
-    if changed:
-        merged.setdefault("keyboard_fact_sources", []).append(fact.get("source", "official"))
+    text = fact.get("keyboard_text", "")
+    states = keyboard_states(text)
+    if (fact.get("numeric_keypad") is True and states["numeric_keypad"] == "yes"
+            and keyboard_status(merged, "numeric_keypad") not in {"optional", "no", "conflict"}):
+        merged["official_verified"] = True
+        merged["official_keypad"] = {"url": fact["page_url"], "text": text}
+    for field in KEYBOARD:
+        if (merged.get(field) is not None or fact.get(field) is not True or states[field] != "yes"
+                or keyboard_status(merged, field) in {"no", "optional", "conflict"}
+                or keyboard_states(evidence.get(field) or "")[field] != "unknown"):
+            continue
+        merged[field] = True
+        evidence[field + "_fact"] = text
+        evidence[field + "_fact_url"] = fact["page_url"]
+        if fact.get("checked_at"):
+            evidence[field + "_checked_at"] = fact["checked_at"]
+        merged["keyboard_fact_sources"] = [fact["source"]]
     return merged
+
+
+def recheck_keyboard(row):
+    """Rebuild prior derived values instead of grandfathering a stale official match."""
+    evidence = row.get("evidence") or {}
+    row["dedicated_gpu"] = _coerce_bool(row.get("dedicated_gpu"))
+    row.pop("keyboard_fact_sources", None)
+    row.pop("official_verified", None)
+    row.pop("official_keypad", None)
+    for field in KEYBOARD:
+        if field + "_fact" in evidence or field + "_fact_url" in evidence:
+            row[field] = None
+            for suffix in ("_fact", "_fact_url", "_checked_at"):
+                evidence.pop(field + suffix, None)
+        if field in evidence:
+            status = keyboard_states(evidence.get(field) or "")[field]
+            if status == "no":
+                row[field] = False
+            elif status != "yes" and row.get(field) is True:
+                row[field] = None
+        reports = row.get("field_evidence", {})
+        if field in reports:
+            reports[field] = [obs for obs in reports[field] if obs["source"] != "品牌官网"]
+    return apply_keyboard_facts(row)
 
 
 def utc_now() -> str:
@@ -301,7 +393,7 @@ def _identity_text(value: Any) -> str:
     text = re.sub(r"\b(?:16|24|32|64)gb\b", "", text)
     text = re.sub(r"\b(?:512gb|[124]tb)\b", "", text)
     text = re.sub(r"\b(?:rtx|gtx)\s*\d{3,4}(?:\s*ti)?\b", "", text)
-    text = re.sub(r"[\W_]+", "", text)
+    text = re.sub(r"[\W_]+", "", text.replace("+", "plus"))
     return text
 
 
@@ -344,15 +436,12 @@ def canonical_model_family(record: dict[str, Any]) -> str:
             text = text.strip()
 
 
+    text = re.sub(r"(?:/(?:\d+(?:\.\d+)?K屏?|\d+Hz|OLED))+$", "", text, flags=re.I)
     family = _identity_text(text)
     canonical_brand = normalize_brand(
         record.get("brand"), str(record.get("title", ""))
     )
     brand_labels = {canonical_brand}
-    # 原始 brand 字段若含括号/配置信息（如 ZOL 机械师整标题），不参与前缀剥离
-    raw_brand = str(record.get("brand") or "")
-    if raw_brand and "(" not in raw_brand and "（" not in raw_brand and len(raw_brand) <= 12:
-        brand_labels.add(raw_brand)
     brand_labels.update(
         alias for alias, canonical in BRAND_ALIASES.items() if canonical == canonical_brand
     )
@@ -377,13 +466,16 @@ def canonical_model_family(record: dict[str, Any]) -> str:
             family = family[: -len(_tok)]
             break
 
-    # MSE 增强：剥离屏幕规格后缀（/2.5K /240Hz /OLED /2.5K屏）
-    family = re.sub(r"/(?:\d+(?:\.\d+)?K|\d+Hz|OLED|\d+K屏)+$", "", family)
-
-    # MSE 增强：统一大小写与空白（Pro/PRO→pro、去连字符空格）
-    family = re.sub(r"\s+", "", family).replace("-", "").lower()
-
     return family or _identity_text(text)
+
+
+def set_series(row):
+    brand = normalize_brand(row.get("brand"), str(row.get("title", "")))
+    row["brand"] = brand
+    family = canonical_model_family(row)
+    name = str(row.get("model_identity") or row.get("model") or row.get("title", ""))
+    row["series_key"] = _compact(brand) + "|" + family
+    row["series_name"] = re.split(r"[(（]", name)[0].strip() or family
 
 
 def build_identity_key(record: dict[str, Any]) -> str:
@@ -484,19 +576,6 @@ def classify_cpu_voltage(cpu: Any) -> str:
     return "unknown"
 
 
-def _coerce_bool(value: Any) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return None
-    normalized = str(value).strip().lower()
-    if normalized in {"true", "1", "yes", "y", "是", "有", "支持"}:
-        return True
-    if normalized in {"false", "0", "no", "n", "否", "无", "不支持"}:
-        return False
-    return None
-
-
 def _desktop_cpu_has_portable_product_form(record: dict[str, Any]) -> bool:
     evidence = record.get("evidence")
     evidence_text = (
@@ -543,14 +622,30 @@ def _record_cpu_voltage(record: dict[str, Any]) -> str:
 
 
 def _confirmed_keyboard(record, field):
+    if (_coerce_bool(record.get(field)) is not True
+            or keyboard_status(record, field) in {"no", "optional", "conflict"}):
+        return False
     evidence = record.get("evidence") or {}
-    return (_coerce_bool(record.get(field)) is True
-            and (field not in evidence or bool(evidence[field] or evidence.get(field + "_fact")))
-            and "弱证据" not in str(evidence.get(field, "")))
+    text = evidence.get(field) or ""
+    if "弱证据" in text:
+        return False
+    if evidence.get(field + "_fact_url"):
+        fact = bound_keyboard_fact(record)
+        if (not fact or fact["page_url"] != evidence[field + "_fact_url"]
+                or fact.get(field) is not True or fact["keyboard_text"] != evidence.get(field + "_fact")
+                or keyboard_states(text)[field] != "unknown"):
+            return False
+        text = fact["keyboard_text"]
+    elif field not in evidence:
+        # A structured, explicit Boolean is accepted when no prose is supplied.
+        return True
+    return keyboard_states(text)[field] == "yes"
 
 
 def meets_publish_requirements(record: dict[str, Any]) -> tuple[bool, list[str]]:
     reasons: list[str] = []
+    if record.get("crawl_warning"):
+        reasons.append("unverified_detail")
     for field in ("numeric_keypad", "keyboard_backlight"):
         if not _confirmed_keyboard(record, field):
             reasons.append(field + "_not_confirmed")
@@ -568,7 +663,7 @@ def meets_publish_requirements(record: dict[str, Any]) -> tuple[bool, list[str]]
         _scr is not None
         and float(_scr) <= 15.5
         and _coerce_bool(record.get("numeric_keypad")) is True
-        and not record.get("official_verified")
+        and not verified_keypad(record)
     ):
         reasons.append("small_screen_numpad_needs_official_verification")
     voltage = _record_cpu_voltage(record)
@@ -595,11 +690,14 @@ def _quality(value: Any) -> int:
 def _merged_bool(records: list[dict[str, Any]], field: str) -> bool | None:
     if any(_coerce_bool(row.get(field)) is False for row in records):
         return False
+    if any(keyboard_status(row, field) in {"conflict", "optional", "no"} for row in records):
+        return None
     return True if any(_confirmed_keyboard(row, field) for row in records) else None
 
 
 def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
-    ordered = sorted(records, key=lambda item: (len(atomic_sources(item)), len(item)), reverse=True)
+    ordered = sorted(records, key=lambda item: (-len(atomic_sources(item)), -len(item),
+                                               str(item.get("source_url") or ""), str(item.get("title") or "")))
     merged = deepcopy(ordered[0])
     clean_catalog_fields(merged)
     protected = {
@@ -613,7 +711,8 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
         "source_rank",
         "source_ranks",
         "numeric_keypad",
-        "keyboard_backlight",
+        "keyboard_backlight", "field_evidence", "offers", "conflicts", "official_verified",
+        "keyboard_fact_sources", "official_keypad", "dedicated_gpu_state", "keyboard_states",
     }
     for record in ordered[1:]:
         for key, value in record.items():
@@ -642,7 +741,7 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
     source_urls: dict[str, str] = {}
     source_ranks: dict[str, int] = {}
     evidence: dict[str, Any] = {}
-    for record in records:
+    for record in ordered:
         record_sources = atomic_sources(record)
         existing_urls = record.get("source_urls")
         if isinstance(existing_urls, dict):
@@ -668,10 +767,16 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
             if isinstance(rank, int):
                 source_ranks[source] = min(rank, source_ranks.get(source, rank))
         if isinstance(record.get("evidence"), dict):
-            evidence.update(record["evidence"])
+            for key, text in record["evidence"].items():
+                if not evidence.get(key):
+                    evidence[key] = text
 
     merged["numeric_keypad"] = _merged_bool(records, "numeric_keypad")
     merged["keyboard_backlight"] = _merged_bool(records, "keyboard_backlight")
+    merged["keyboard_states"] = {}
+    for field in KEYBOARD:
+        states = {keyboard_status(row, field) for row in records} - {"unknown"}
+        merged["keyboard_states"][field] = "conflict" if len(states) > 1 else next(iter(states), "unknown")
     merged["atomic_source_names"] = sources
     merged["source"] = "+".join(sources)
     merged["source_count"] = len(sources)
@@ -686,11 +791,13 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
     merged["source_ranks"] = source_ranks
     merged["source_rank"] = min(source_ranks.values()) if source_ranks else None
     # Preserve the actual positive observation when another source lacks specs.
-    for field in ("numeric_keypad", "keyboard_backlight"):
+    for field in KEYBOARD:
         if merged[field] is True:
             for row in records:
                 text = (row.get("evidence") or {}).get(field)
-                if text and _confirmed_keyboard(row, field):
+                if text and _confirmed_keyboard(row, field) and not row["evidence"].get(field + "_fact_url"):
+                    for suffix in ("_fact", "_fact_url", "_checked_at"):
+                        evidence.pop(field + suffix, None)
                     evidence[field] = text
                     break
     merged["evidence"] = evidence
@@ -707,43 +814,66 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
             merged["cpu"] = f"{_fam2}-{_cpu_v2.strip()}"
     merged["cpu_voltage_type"] = _record_cpu_voltage(merged)
     merged["identity_key"] = build_identity_key(merged)
-    merged = apply_keyboard_facts(merged)
-    # GPU 一致性清洗：dedicated_gpu 与 gpu/gpu_type 必须一致
-    # （ZOL 详情页 gpu 提取可能与标题判定冲突：集显标签+独显型号是数据错误）
-    dg = _coerce_bool(merged.get("dedicated_gpu"))
-    gpu_text = str(merged.get("gpu") or "")
-    if dg is False and re.search(r"\b(RTX|GTX|RX\s?\d|Arc\s?\d+|独显|独立显卡)\b", gpu_text, re.I):
-        # 集显标签但 gpu 是独显型号：清空 gpu（避免矛盾展示）
-        merged["gpu"] = ""
-        merged["gpu_type"] = "integrated"
-    elif dg is True and str(merged.get("gpu_type") or "") == "integrated":
-        merged["gpu_type"] = "dedicated"
+    merged = recheck_keyboard(merged)
+    set_series(merged)
+    collect_reports(merged, ordered)
     return merged
 
 
+def disputed_identity(row):
+    """A disputed card can only represent the same native observation on replay."""
+    if not (row.get("gpu_conflict") or row.get("configuration_ambiguous")) and len(gpu_readings(row)) < 2:
+        return None
+    return (tuple(atomic_sources(row)), row.get("source_product_id"), row.get("source_url"),
+            row.get("title"), row.get("gpu"), str((row.get("evidence") or {}).get("gpu") or ""))
+
+
+def configuration_signature(row):
+    return (build_identity_key(row), disputed_identity(row), gpu_signature(row), tuple(sorted(gpu_readings(row))),
+            row.get("dedicated_gpu"), row.get("memory_gb"), row.get("storage_gb"),
+            row.get("screen_size"), normalize_resolution(row.get("resolution")), row.get("refresh_rate"))
+
+
 def _cfg_compatible(a: Any, b: Any) -> bool:
-    """配置兼容：同值/一方缺失/差值在容差内视为兼容；否则不兼容（不合并）。"""
+    """只允许缺失或等值，容量和屏幕参数不做相似度合并。"""
     if a is None or b is None:
         return True
     try:
         na, nb = float(a), float(b)
     except (TypeError, ValueError):
         return str(a) == str(b)
-    return abs(na - nb) <= max(0.05 * max(na, nb), 1.0)
+    return na == nb
 
 
 def compatible_sku(left, right):
+    if left is right:
+        return True
+    if disputed_identity(left) or disputed_identity(right):
+        return bool(left.get("source_url") or left.get("source_product_id")) and (
+            configuration_signature(left) == configuration_signature(right))
     if any(not _cfg_compatible(left.get(k), right.get(k)) for k in ("memory_gb", "storage_gb")):
         return False
-    if left.get("screen_size") and right.get("screen_size") and abs(float(left["screen_size"]) - float(right["screen_size"])) > 0.2:
+    if any(not _cfg_compatible(left.get(k), right.get(k)) for k in ("screen_size", "refresh_rate")):
+        return False
+    if (left.get("resolution") and right.get("resolution")
+            and normalize_resolution(left["resolution"]) != normalize_resolution(right["resolution"])):
         return False
     flags = {_coerce_bool(r.get("dedicated_gpu")) for r in (left, right)}
     if True in flags and False in flags:
         return False
-    # Only split on explicit, distinct GPU models, not marketing text.
-    models = [re.search(r"(?:RTX|GTX|RX)\s*\d{3,4}(?:\s*TI)?", str(r.get("gpu", "")), re.I)
-              for r in (left, right)]
-    return not all(models) or len({re.sub(r"\s+", "", m.group().upper()) for m in models}) == 1
+    # A disagreement about a GPU model is a different variant, not a
+    # longer or shorter marketing description of the primary listing.
+    signatures = [gpu_signature(row) for row in (left, right)]
+    if any(s and s.startswith("raw:") for s in signatures):
+        return signatures[0] == signatures[1] and (left is right or bool(
+            left.get("source_url") and left["source_url"] == right.get("source_url")
+            and atomic_sources(left) == atomic_sources(right) and left.get("title") == right.get("title")))
+    if all(signatures) and signatures[0] != signatures[1]:
+        return False
+    cards = [gpu_readings(row) for row in (left, right)]
+    if all(cards):
+        return cards[0] == cards[1]
+    return True
 
 
 def merge_records(
@@ -751,33 +881,43 @@ def merge_records(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     # Product IDs are local evidence. Never combine different CPU models or
     # transfer keyboard facts between conflicting hardware configurations.
-    groups: dict[str, list[list[dict[str, Any]]]] = {}
+    buckets = {}
+    rejected = []
     for raw in records:
-        record = clean_catalog_fields(deepcopy(raw))
+        if raw.get("crawl_warning"):
+            rejected.append({"title": raw.get("title"), "reasons": ["unverified_detail"],
+                             "atomic_source_names": atomic_sources(raw)})
+            continue
+        record = recheck_keyboard(clean_catalog_fields(deepcopy(raw)))
         record["atomic_source_names"] = atomic_sources(record)
-        variants = groups.setdefault(build_identity_key(record), [])
-        matches = [group for group in variants if all(compatible_sku(record, row) for row in group)]
-        if len(matches) == 1:
-            matches[0].append(record)
-        else:
-            variants.append([record])
-    final_groups = [group for variants in groups.values() for group in variants]
+        buckets.setdefault(build_identity_key(record), []).append(record)
+    final_groups = []
+    for bucket in buckets.values():
+        # Discover competing versions before assigning sparse records. A row
+        # compatible with both 165 Hz and 240 Hz cannot vote for either one.
+        peers = [{i} for i in range(len(bucket))]
+        for i, row in enumerate(bucket):
+            for j in range(i):
+                if compatible_sku(row, bucket[j]):
+                    peers[i].add(j)
+                    peers[j].add(i)
+        grouped = {}
+        for i, row in enumerate(bucket):
+            neighbors = peers[i]
+            ambiguous = any(not neighbors <= peers[j] for j in neighbors)
+            # A non-clique may contain many incompatible sparse records with
+            # the same blank fields. Never share an observation across them.
+            if ambiguous:
+                row["configuration_ambiguous"] = True
+                final_groups.append([row])
+                continue
+            key = frozenset(neighbors)
+            grouped.setdefault(key, []).append(row)
+        final_groups.extend(grouped.values())
 
     accepted: list[dict[str, Any]] = []
-    rejected: list[dict[str, Any]] = []
-    seen_final: set[str] = set()
     for group in final_groups:
         merged = merge_group(group)
-        # 去重：同 identity+同配置签名（GPU/内存/存储）只保留一条
-        sig = (
-            str(merged.get("identity_key", ""))
-            + "|" + str(merged.get("gpu") or "")
-            + "|" + str(merged.get("memory_gb") or "")
-            + "|" + str(merged.get("storage_gb") or "")
-        )
-        if sig in seen_final:
-            continue
-        seen_final.add(sig)
         allowed, reasons = meets_publish_requirements(merged)
         if allowed or not publish_only:
             merged["publish_eligible"] = allowed
@@ -791,6 +931,8 @@ def merge_records(
                     "title": merged.get("title"),
                     "atomic_source_names": merged["atomic_source_names"],
                     "reasons": reasons,
+                    "conflicts": merged.get("conflicts", {}),
+                    "field_evidence": merged.get("field_evidence", {}),
                 }
             )
 
@@ -802,6 +944,35 @@ def merge_records(
         )
     )
     return accepted, rejected
+
+
+def revalidate_payload(payload):
+    """Migrate old, derived admissions without losing the original source snapshot."""
+    if payload.get("count", len(payload["items"])) != len(payload["items"]):
+        raise ValueError("baseline count mismatch")
+    kept, rejected = [], []
+    for original in payload["items"]:
+        row = recheck_keyboard(deepcopy(original))
+        allowed, reasons = meets_publish_requirements(row)
+        if not allowed:
+            rejected.append({"identity_key": original.get("identity_key"),
+                             "source_url": original.get("source_url"), "reasons": reasons})
+            continue
+        set_series(row)
+        row["identity_key"] = build_identity_key(row)
+        collect_reports(row, [deepcopy(row)])
+        enrich_item(row)
+        kept.append(row)
+    if payload["items"] and not kept:
+        raise ValueError("revalidation would empty the published catalogue")
+    current = {**payload, "items": kept, "count": len(kept)}
+    if rejected:
+        current["sources"] = sorted({s for row in kept for s in atomic_sources(row)})
+        current["pipeline"] = {**payload.get("pipeline", {}), "baseline_recheck": {
+            "examined": len(payload["items"]), "eligible": len(kept), "quarantined": len(rejected)}}
+        if "gap" in current["pipeline"]:
+            current["pipeline"]["previous_gap"] = current["pipeline"].pop("gap")
+    return current, rejected
 
 
 def build_payload(items: list[dict[str, Any]], rejected: list[dict[str, Any]]) -> dict[str, Any]:

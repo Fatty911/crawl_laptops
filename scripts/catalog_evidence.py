@@ -5,18 +5,15 @@ from datetime import datetime
 from pathlib import Path
 
 try:
+    from scripts.catalog_quality import gpu_model
     from scripts.crawl_pconline import title_fields
     from scripts.crawler_utils import clean_catalog_fields, infer_brand
     from scripts.merge_data import build_identity_key, canonical_cpu_identity, compatible_sku
 except ModuleNotFoundError:
+    from catalog_quality import gpu_model
     from crawl_pconline import title_fields
     from crawler_utils import clean_catalog_fields, infer_brand
     from merge_data import build_identity_key, canonical_cpu_identity, compatible_sku
-
-
-def gpu_model(text):
-    match = re.search(r"(?:RTX|GTX|RX)\s*\d{4}(?:M(?:\s*XT)?|\s*Ti)?\b", text or "", re.I)
-    return re.sub(r"\s+", "", match[0]).upper() if match else None
 
 
 def exact_variant(candidate, item):

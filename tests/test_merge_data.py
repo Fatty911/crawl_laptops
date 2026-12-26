@@ -23,7 +23,7 @@ def laptop(source, *, price, title="联想 ThinkBook 16+ 2025", model="ThinkBook
     }
 
 
-def test_small_screen_numpad_needs_official_verification():
+def test_small_screen_numpad_needs_official_verification(monkeypatch):
     """≤15.5寸+数字键盘：未官网验证必须拒绝（14寸数字键盘存疑）。"""
     from scripts.merge_data import meets_publish_requirements
 
@@ -43,8 +43,17 @@ def test_small_screen_numpad_needs_official_verification():
     assert "small_screen_numpad_needs_official_verification" in reasons
 
     small["official_verified"] = True
-    allowed, _ = meets_publish_requirements(small)
-    assert allowed
+    assert not meets_publish_requirements(small)[0]  # An unbound historical Boolean is insufficient.
+    from scripts import merge_data
+    fact = dict(model="惠普战66 八代 14英寸", series="战66", size_inch="14英寸",
+                page_url="https://www.hpstore.cn/test-14.html", source="hp-official",
+                keyboard_text="带独立数字键盘", numeric_keypad=True)
+    monkeypatch.setattr(merge_data, "load_keyboard_facts", lambda: [fact])
+    bound = merge_data.recheck_keyboard(dict(small, title=fact["model"], brand="惠普"))
+    assert meets_publish_requirements(bound)[0]
+    assert not meets_publish_requirements(dict(bound, title="惠普战X 14英寸"))[0]
+    assert not meets_publish_requirements(dict(bound, brand="联想"))[0]
+    assert not meets_publish_requirements(dict(bound, official_keypad={"url": "unknown"}))[0]
 
     big = dict(small, screen_size=16.0)
     big.pop("official_verified", None)

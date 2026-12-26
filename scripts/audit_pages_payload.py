@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts.merge_data import atomic_sources, meets_publish_requirements, normalize_source_name
+    from scripts.merge_data import atomic_sources, meets_publish_requirements, normalize_source_name, configuration_signature
 except ModuleNotFoundError:
-    from merge_data import atomic_sources, meets_publish_requirements, normalize_source_name
+    from merge_data import atomic_sources, meets_publish_requirements, normalize_source_name, configuration_signature
 
 
 def payload_sources(payload: dict[str, Any]) -> set[str]:
@@ -46,20 +46,15 @@ def audit_payload(
         if count <= 1:
             continue
         dup_items = [item for item in items if item.get("identity_key") == key]
-        sigs = {
-            (
-                str(item.get("gpu") or ""),
-                item.get("memory_gb"),
-                item.get("storage_gb"),
-            )
-            for item in dup_items
-        }
+        sigs = {configuration_signature(item) for item in dup_items}
         if len(sigs) < len(dup_items):
             errors.append(f"duplicate identity_key {key} with identical config")
     for item in items:
         allowed, reasons = meets_publish_requirements(item)
         if not allowed:
             errors.append(f"ineligible item {item.get('identity_key')}: {','.join(reasons)}")
+        if item.get("gpu_conflict") and item.get("dedicated_gpu") is not None:
+            errors.append("conflicting GPU must not be presented as certain")
         sources = atomic_sources(item)
         if not sources:
             errors.append(f"item {item.get('identity_key')} has no atomic source")

@@ -267,11 +267,15 @@ def test_conflicting_configurations_do_not_exchange_evidence():
 
 def test_preserve_links_only_on_exact_sku_and_guard_absolute_count(tmp_path, monkeypatch):
     current = build_payload(*merge_records(rows()[:1]))
-    old = dict(current["items"][0], numeric_keypad=None, atomic_source_names=["JD", "ZOL"],
+    old = dict(current["items"][0], atomic_source_names=["JD", "ZOL"],
                source_urls={"JD": "https://item.jd.com/1", "ZOL": rows()[0]["source_url"]})
     baseline = {"items": [old, rows()[1]]}
     kept = preserve(current, baseline)
     assert kept["count"] == 2 and kept["items"][0]["atomic_source_names"] == ["JD", "ZOL"]
+    for invalid in (dict(old, numeric_keypad=None), dict(old, crawl_warning="detail_risk_verification")):
+        clean = preserve(current, {"items": [invalid, rows()[1]]})
+        assert clean["count"] == 2 and all("JD" not in r["atomic_source_names"] for r in clean["items"])
+    assert current["items"][0]["atomic_source_names"] == ["ZOL"]
     for key, payload in (("old", baseline), ("new", current)):
         (tmp_path / key).write_text(json.dumps(payload))
     monkeypatch.setattr(sys, "argv", ["verify", "--baseline", str(tmp_path / "old"),

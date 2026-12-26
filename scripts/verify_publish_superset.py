@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts.merge_data import build_identity_key, meets_publish_requirements
+    from scripts.merge_data import build_identity_key, meets_publish_requirements, compatible_sku, revalidate_payload
 except ModuleNotFoundError:
-    from merge_data import build_identity_key, meets_publish_requirements
+    from merge_data import build_identity_key, meets_publish_requirements, compatible_sku, revalidate_payload
 
 
 def identities(payload: dict[str, Any], eligible_only: bool = False) -> set[str]:
@@ -27,6 +27,31 @@ def identities(payload: dict[str, Any], eligible_only: bool = False) -> set[str]
     return result
 
 
+def missing_configurations(baseline, candidate):
+    """One distinct eligible successor per earlier SKU, including its original links."""
+    by_model = {}
+    for item in candidate["items"]:
+        if meets_publish_requirements(item)[0]:
+            by_model.setdefault(build_identity_key(item), []).append(item)
+    consumed = set()
+    missing = []
+    for old in baseline["items"]:
+        links = old.get("source_urls", {})
+        matches = [row for row in by_model.get(build_identity_key(old), [])
+                   if compatible_sku(old, row) and id(row) not in consumed
+                   and all(not url or row.get("source_urls", {}).get(source) == url
+                           for source, url in links.items())
+                   and all(not old.get(key) or row.get(key) for key in
+                           ("memory_gb", "storage_gb", "gpu", "resolution", "refresh_rate", "screen_size"))
+                   and (old.get("dedicated_gpu") is None or row.get("dedicated_gpu") is not None
+                        or row.get("gpu_conflict"))]
+        if len(matches) != 1:
+            missing.append(build_identity_key(old))
+        else:
+            consumed.add(id(matches[0]))
+    return missing
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline", required=True)
@@ -38,34 +63,15 @@ def main() -> int:
         return 0
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     candidate = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
-    baseline_count = len(baseline["items"])
-    if len(candidate["items"]) < baseline_count:
-        print("publish shrink detected: total row count regressed", file=sys.stderr)
+    eligible, quarantine = revalidate_payload(baseline)
+    if len(candidate["items"]) < eligible["count"]:
+        print("publish shrink detected: eligible row count regressed", file=sys.stderr)
         return 2
-    missing = identities(baseline, eligible_only=True) - identities(candidate)
+    missing = missing_configurations(eligible, candidate)
     if missing:
-        # 豁免：同 source_url 被候选新记录覆盖的旧记录（数据升级——如机械师空壳→完整规格，
-        # identity 因 CPU/屏幕字段变化而不同，但产品仍在）不算回归
-        candidate_urls = {
-            str(item.get("source_url") or "")
-            for item in candidate.get("items", [])
-        }
-        covered = set()
-        for item in baseline.get("items", []):
-            url = str(item.get("source_url") or "")
-            if url and url in candidate_urls:
-                key = build_identity_key(item)
-                if key in missing:
-                    covered.add(key)
-        real_missing = missing - covered
-        if covered:
-            print(f"superset: {len(covered)} identities covered by same-source_url upgrade (not regression)", file=sys.stderr)
-        if real_missing:
-            print(f"publish shrink detected: {len(real_missing)} identities missing", file=sys.stderr)
-            for key in sorted(real_missing)[:20]:
-                print(f"  {key}", file=sys.stderr)
-            return 2
-    print(f"superset verified: {len(identities(baseline, eligible_only=True))} baseline identities retained")
+        print(f"publish shrink detected: {len(missing)} missing or ambiguous configurations", file=sys.stderr)
+        return 2
+    print(f"superset verified: {eligible['count']} configurations, {len(quarantine)} no longer eligible")
     return 0
 
 

@@ -13,9 +13,11 @@ from pathlib import Path
 try:
     from scripts.audit_pages_payload import audit_payload
     from scripts.catalog_evidence import apply_listing_facts
+    from scripts.merge_data import revalidate_payload, enrich_item
 except ModuleNotFoundError:
     from audit_pages_payload import audit_payload
     from catalog_evidence import apply_listing_facts
+    from merge_data import revalidate_payload, enrich_item
 
 
 def enrich_display(payload):
@@ -33,6 +35,8 @@ def enrich_display(payload):
             if (old and old["title"] == item.get("title") and (old.get("price") or 0) > 0
                     and "ZOL" in item["atomic_source_names"]):
                 item["historical_price"] = old["price"]
+    for item in payload["items"]:
+        enrich_item(item)
     if (os.getenv("GITHUB_ACTIONS") == "true" and not os.getenv("LAPTOP_TICKET")) or not payload.get("frontendUpdatedAt"):
         payload["frontendUpdatedAt"] = subprocess.check_output(
             ["git", "log", "-1", "--format=%cI", "--", "docs/app.js", "docs/index.html", "docs/style.css"],
@@ -42,10 +46,22 @@ def enrich_display(payload):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True)
+    parser.add_argument("--recheck-report", type=Path, help="Private ledger outside the published site")
     parser.add_argument("--config", default="config/filter_conditions.json")
     parser.add_argument("--docs-dir", default="docs")
     args = parser.parse_args()
-    payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    source = Path(args.input)
+    original = json.loads(source.read_text(encoding="utf-8"))
+    payload, quarantine = revalidate_payload(original)
+    if args.recheck_report:
+        if args.recheck_report.resolve().is_relative_to(Path(args.docs_dir).resolve()):
+            raise SystemExit("recheck report cannot go in the public site")
+        args.recheck_report.write_text(json.dumps(quarantine, ensure_ascii=False), encoding="utf-8")
+    if quarantine:
+        # The review ledger belongs with the private input, outside the public site.
+        print(f"Rechecked {original['count']} configurations, withheld {len(quarantine)}")
+        for reason in sorted({r for row in quarantine for r in row["reasons"]}):
+            print(reason, sum(reason in row["reasons"] for row in quarantine))
     errors = audit_payload(payload)
     if errors:
         raise SystemExit("invalid release payload: " + "; ".join(errors))

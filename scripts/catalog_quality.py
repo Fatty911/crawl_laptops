@@ -1,0 +1,336 @@
+"""Per-configuration evidence. Scheduling and display hints never grant admission."""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+if __package__:
+    from .crawler_utils import ARC_BOARD, ARC_PROCESSOR, gpu_state, keyboard_states, specification_fields
+else:
+    from crawler_utils import ARC_BOARD, ARC_PROCESSOR, gpu_state, keyboard_states, specification_fields
+
+KEYBOARD = ("numeric_keypad", "keyboard_backlight")
+SUPPLEMENT = ("brightness", "hdr_brightness", "storage_protocol", "storage_slots", "screen_type",
+              "color_gamut", "ports", "battery_wh", "weight_kg", "usb4", "usb_pd",
+              "video_output", "port_bandwidth_gbps", "thunderbolt_version", "memory_expandable")
+IDENTIFIERS = ("cpu", "gpu", "dedicated_gpu", "memory_gb", "storage_gb", "screen_size",
+               "resolution", "refresh_rate")
+HOST_SOURCE = {"item.jd.com": "JD", "detail.zol.com.cn": "ZOL",
+               "product.pconline.com.cn": "PConline", "www.machenike.com": "Machinike"}
+
+
+def coerce_bool(value):
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in {"true", "1", "yes", "y", "是", "有", "支持"}:
+        return True
+    if normalized in {"false", "0", "no", "n", "否", "无", "不支持"}:
+        return False
+    return None
+
+
+_DISCRETE = re.compile(
+    rf"{ARC_BOARD}|"
+    r"(?:RTX|GTX|RX|MX)\s*(?:Pro\s*|A)?\d{3,4}(?!\d)"
+    r"(?:[\s-]*(?:Ti(?:[\s-]*SUPER)?|SUPER|Max[\s-]?[QP]|XTX|XT|GRE|Ada|Blackwell|"
+    r"M(?:[\s-]*XTX?)?|S|D)(?![a-z]))*", re.I)
+_INTEGRATED = re.compile(
+    rf"{ARC_PROCESSOR}|"
+    r"(?<![a-z])(?:radeon\s*(?:\d{3,4}m|graphics|vega\s*\d+)|"
+    r"iris\s*(?:xe|pro|plus|graphics)(?:\s*\d+)?|(?:intel\s*)?u?hd\s*graphics(?:\s*\d{3,4})?|"
+    r"(?:intel\s*)?u?hd\s*\d{3,4}(?!\s*(?:[/x×*]|hz|p\b|nit|[a-z0-9]))|intel\s*(?:graphics|u?hd\b))", re.I)
+
+
+def gpu_models(text, integrated=True):
+    value = re.sub(r"\((?:TM|R)\)", "", str(text or ""), flags=re.I)
+    for pattern in (_DISCRETE, _INTEGRATED) if integrated else (_DISCRETE,):
+        for match in pattern.finditer(value):
+            name = re.sub(r"[\s-]", "", match[0].upper())
+            name = re.sub(r"^ARC(?:TM|™)", "ARC", name)
+            yield re.sub(r"^(?:INTEL)?(U?HD)(?:GRAPHICS)?", r"\1", name)
+
+
+def gpu_model(text, *, integrated=False):
+    """Prefer the discrete identifier of a dual-GPU product for its native listing."""
+    return next(gpu_models(text, integrated), None)
+
+
+def gpu_readings(row):
+    fields = (row.get("title"), row.get("gpu"), (row.get("evidence") or {}).get("gpu"))
+    return {model for value in fields for model in gpu_models(value)}
+
+
+def conflicting_models(models):
+    # An explicit pair can have one of each. Differing signals about the same
+    # component are never treated as two installed adapters.
+    discrete = {name for name in models if _DISCRETE.fullmatch(name)}
+    return len(discrete) > 1 or len(models - discrete) > 1
+
+
+def gpu_signature(row):
+    """Unknown text is not a missing value. Do not erase a variant by guessing."""
+    value = str(row.get("gpu") or "").strip()
+    if not value:
+        return gpu_model(row.get("title"), integrated=True) or gpu_model((row.get("evidence") or {}).get("gpu"), integrated=True)
+    return gpu_model(value, integrated=True) or ("raw:" + value.casefold())
+
+
+def keyboard_status(row, field):
+    """Retain explicit restrictions through re-merges even when the Boolean is null."""
+    raw = (row.get("evidence") or {}).get(field)
+    states = {keyboard_states(raw or "")[field], (row.get("keyboard_states") or {}).get(field)}
+    values = [o.get("value") for o in row.get("field_evidence", {}).get(field, [])]
+    for value in [row.get(field), *values]:
+        if value is True:
+            states.add("yes")
+        elif value is False:
+            states.add("no")
+        elif value in ("conflict", "optional", "no", "yes"):
+            states.add(value)
+    known = states - {None, "unknown"}
+    if "conflict" in known or len(known) > 1:
+        return "conflict"
+    return next(iter(known), "unknown")
+
+
+def owner(url):
+    try:
+        loc = urlsplit(url or "")
+        return HOST_SOURCE.get(loc.netloc) if loc.scheme == "https" else None
+    except ValueError:
+        return None
+
+
+def time_key(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+        if stamp.tzinfo:
+            return stamp.astimezone(timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return ""
+
+
+def remember_offer(item, price, url, timestamp, source, *, archive=False):
+    """One most recent observation per source, listing and type. Never redate a cached price."""
+    if type(price) not in (int, float) or not 0 < price < 1_000_000:
+        return False
+    source = owner(url) or source
+    kind = "historical" if archive or not time_key(timestamp) else (
+        "retail" if source in {"JD", "Machinike"} else "reference")
+    offer = dict(price=price, source=source, url=url, checked_at=timestamp, kind=kind)
+    offers = item.setdefault("offers", [])
+    for index, old in enumerate(offers):
+        if (old["source"], old.get("url"), old["kind"]) == (source, url, kind):
+            if time_key(old.get("checked_at")) >= time_key(timestamp):
+                return False
+            offers[index] = offer
+            break
+    else:
+        offers.append(offer)
+    if kind != "historical" and (not item.get("price") or time_key(timestamp) > time_key(item.get("price_checked_at"))):
+        item.update(price=price, price_url=url, price_checked_at=timestamp)
+    return True
+
+
+def remember_value(item, field, value, source, url, stamp, raw=None):
+    if value in (None, "", []):
+        return False
+    entry = dict(source=source, value=value, url=url, checked_at=stamp)
+    if raw and raw != value:
+        entry["raw"] = str(raw)[:500]
+    facts = item.setdefault("field_evidence", {}).setdefault(field, [])
+    for index, old in enumerate(facts):
+        if (old["source"], old.get("url")) == (source, url):
+            if field == "gpu" and old.get("raw") != entry.get("raw"):
+                continue
+            if field in (*KEYBOARD, "dedicated_gpu", "gpu") and old["value"] != value:
+                continue
+            if time_key(old.get("checked_at")) >= time_key(stamp):
+                return False
+            facts[index] = entry
+            return True
+    facts.append(entry)
+    return True
+
+
+def source_gpu_state(row):
+    """Resolve one native listing before any neighboring evidence is folded into it."""
+    readings = {row.get("dedicated_gpu_state"),
+                gpu_state(row.get("title"), row.get("gpu"), (row.get("evidence") or {}).get("gpu"))}
+    if row.get("gpu_conflict") or conflicting_models(gpu_readings(row)):
+        return "conflict"
+    flag = coerce_bool(row.get("dedicated_gpu"))
+    if flag is not None:
+        readings.add("yes" if flag else "no")
+    readings.add({"integrated": "no", "dedicated": "yes"}.get(row.get("gpu_type")))
+    known = readings - {"unknown", None, ""}
+    return "conflict" if len(known) > 1 else next(iter(known), "unknown")
+
+
+def observe_gpu(item, row, source):
+    status = source_gpu_state(row)
+    value = {"yes": True, "no": False}.get(status, status)
+    raw = (row.get("evidence") or {}).get("gpu") or row.get("gpu") or row.get("title")
+    for reading in (row.get("title"), row.get("gpu"), (row.get("evidence") or {}).get("gpu")):
+        for model in gpu_models(reading):
+            remember_value(item, "gpu", model, source, row.get("source_url"),
+                           row.get("fetched_at"), reading)
+    if status == "unknown" and not raw:
+        return False
+    return remember_value(item, "dedicated_gpu", value, source, row.get("source_url"),
+                          row.get("fetched_at"), raw)
+
+
+def add_observation(item, row, source):
+    """Caller has already bound the native detail page to a unique compatible SKU."""
+    url = row.get("source_url")
+    stamp = row.get("fetched_at")
+    changed = remember_offer(item, row.get("price"), row.get("price_url") or url,
+                             row.get("price_checked_at") or stamp, source)
+    changed = observe_gpu(item, row, source) or changed
+    raw = row.get("evidence") or {}
+    if (not item.get("gpu") and row.get("gpu") and row.get("dedicated_gpu") is False
+            and item.get("dedicated_gpu") is False and gpu_state(row["gpu"]) == "no"):
+        item["gpu"] = row["gpu"]
+    for key in IDENTIFIERS + KEYBOARD + SUPPLEMENT:
+        if key == "dedicated_gpu" or (key == "gpu" and gpu_model(row.get("gpu"), integrated=True)):
+            continue
+        value = row.get(key)
+        if key in KEYBOARD:
+            status = keyboard_status(row, key)
+            if status in ("optional", "conflict"):
+                value = status
+            elif raw.get(key + "_fact_url") or not raw.get(key):
+                continue
+        detail = raw.get(key)
+        if key in ("usb4", "usb_pd", "thunderbolt_version", "video_output", "port_bandwidth_gbps"):
+            detail = raw.get("ports") or row.get("ports")
+        if remember_value(item, key, value, source, url, stamp, detail):
+            if key in SUPPLEMENT and item.get(key) in (None, "", []):
+                item[key] = value
+            changed = True
+    resolve_reports(item)
+    return changed
+
+
+def comparable(key, value):
+    """Only remove display aliases. Model numbers, Ti, HX and other variants survive."""
+    if key not in ("cpu", "gpu"):
+        return value
+    if key == "gpu":
+        model = gpu_model(value, integrated=True)
+        if model:
+            return model
+    text = str(value or "").strip().lower()
+    text = re.sub(r"^(?:nvidia\s+|amd\s+|intel\s+|英特尔|酷睿|geforce\s+|core\s+)+", "", text)
+    text = re.sub(r"^(?:ryzen|锐龙)\s*(?=[3579])", "r", text)
+    return re.sub(r"[\s-]", "", text)
+
+
+def resolve_reports(item):
+    reports = item.get("field_evidence", {})
+    conflicts = {}
+    if item.get("configuration_ambiguous"):
+        conflicts["configuration"] = "多种硬件配置均可能匹配，仅保留本商品的证据"
+    for key in (*SUPPLEMENT, *KEYBOARD):
+        values = {str(e["value"]) for e in reports.get(key, [])}
+        if len(values) > 1 and key != "ports":
+            conflicts[key] = "来源读数不同，保留各项原始记录"
+    for field in KEYBOARD:
+        status = keyboard_status(item, field)
+        if status in {"conflict", "optional"}:
+            conflicts[field] = "键盘证据冲突" if status == "conflict" else "仅有选配证据"
+    models = gpu_readings(item)
+    for report in reports.get("gpu", []):
+        models.update(gpu_models(report["value"]))
+        models.update(gpu_models(report.get("raw")))
+    signature = gpu_signature(item)
+    if signature and signature.startswith("raw:") and gpu_readings(item):
+        conflicts["gpu"] = "显卡参数无法与具体独显型号对应"
+    if conflicting_models(models):
+        conflicts["gpu"] = "显卡具体型号或版本不同，需核对商品配置"
+    flag = coerce_bool(item.get("dedicated_gpu"))
+    states = {source_gpu_state(item)}
+    for report in reports.get("dedicated_gpu", []):
+        value = report["value"]
+        states.add({True: "yes", False: "no"}.get(coerce_bool(value), value if value in ("conflict", "optional") else "unknown"))
+    states.discard("unknown")
+    if "gpu" in conflicts or "conflict" in states or len(states) > 1:
+        conflicts["dedicated_gpu"] = "标题或显卡参数冲突，暂不按确定的显卡配置筛选"
+        state = "conflict"
+    else:
+        state = next(iter(states), "unknown")
+    if state in {"conflict", "optional"}:
+        item.update(dedicated_gpu=None, gpu_type="unknown")
+    elif state in {"yes", "no"}:
+        flag = state == "yes"
+        item.update(dedicated_gpu=flag, gpu_type="dedicated" if flag else "integrated")
+    else:
+        item.update(dedicated_gpu=None, gpu_type="unknown")
+    item["dedicated_gpu_state"] = state
+    item["gpu_conflict"] = state == "conflict"
+    item["conflicts"] = conflicts
+    # Two badges do not prove agreement. Require two independent listings
+    # that each observed the same four identifying components.
+    verified = set(item.get("atomic_source_names", []))
+    required = ["cpu", "memory_gb", "storage_gb", "dedicated_gpu"]
+    if flag is True:
+        required.append("gpu")
+    for key in required:
+        verified &= {e["source"] for e in reports.get(key, [])
+                     if owner(e.get("url")) == e["source"]
+                     and item.get("source_urls", {}).get(e["source"]) == e["url"]
+                     and comparable(key, e["value"]) == comparable(key, item.get(key))}
+    item["multi_verified"] = len(verified) > 1 and not conflicts
+
+
+def collect_reports(item, rows):
+    """Keep original attribution when the input is itself an already merged row."""
+    item["field_evidence"] = {}
+    item["offers"] = []
+    for row in rows:
+        for offer in row.get("offers", []):
+            remember_offer(item, offer["price"], offer.get("url"), offer.get("checked_at"),
+                           offer["source"], archive=offer["kind"] == "historical")
+        for field, facts in row.get("field_evidence", {}).items():
+            for entry in facts:
+                remember_value(item, field, entry["value"], entry["source"], entry.get("url"),
+                               entry.get("checked_at"), entry.get("raw"))
+        url = row.get("source_url")
+        sources = row.get("atomic_source_names", [])
+        source = sources[0] if len(sources) == 1 else owner(url)
+        if not row.get("field_evidence"):
+            # A legacy merged value cannot be credited to every linked provider.
+            label = source if len(sources) == 1 else "历史合并记录"
+            add_observation(item, row, label or row.get("source", "历史记录"))
+        else:
+            if not row["field_evidence"].get("dedicated_gpu"):
+                observe_gpu(item, row, source if len(sources) == 1 else "历史合并记录")
+            remember_offer(item, row.get("price"), row.get("price_url") or url,
+                           row.get("price_checked_at"), source or "历史记录")
+    raw = item.get("evidence") or {}
+    for field in KEYBOARD:
+        if raw.get(field + "_fact_url"):
+            remember_value(item, field, item[field], "品牌官网", raw[field + "_fact_url"],
+                           raw.get(field + "_checked_at"), raw[field + "_fact"])
+    resolve_reports(item)
+
+
+def enrich_item(item):
+    for key, val in specification_fields({"ports": item.get("ports") or []}).items():
+        if key in SUPPLEMENT and val is not None and item.get(key) in (None, "", []):
+            item[key] = val
+            for report in item.get("field_evidence", {}).get("ports", []):
+                if specification_fields({"ports": report["value"]}).get(key) == val:
+                    remember_value(item, key, val, report["source"], report.get("url"),
+                                   report.get("checked_at"), report["value"])
+    for source, fact in item.get("listing_evidence", {}).items():
+        remember_offer(item, fact.get("price"), fact.get("detail_url") or fact.get("url"),
+                       fact.get("checked_at"), source)
+    if item.get("historical_price"):
+        remember_offer(item, item["historical_price"], item.get("source_urls", {}).get("ZOL"),
+                       "2026-08", "ZOL", archive=True)
+    resolve_reports(item)

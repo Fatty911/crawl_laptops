@@ -15,6 +15,7 @@ from scripts.aws_batch import ASSET, HOSTS, MAX_BYTES, REPO, check_batch, check_
 from scripts.download_verified_release import download_assets, select_release
 from scripts.catalog_evidence import apply_listing_facts
 from scripts.gap_evidence import attach_links
+from scripts.merge_data import revalidate_payload
 from scripts.publish_github_release import GitHub
 
 BASE = Path("baseline/laptops-latest.json")
@@ -103,7 +104,8 @@ def process_gap(batch, origin, directory, frontend, prior):
     if digest(BASE.read_bytes()) != batch["baseline_sha256"]:
         raise ValueError("published baseline changed since gap planning")
     output = directory / "linked.json"
-    payload = json.loads(BASE.read_bytes())
+    payload, quarantine = revalidate_payload(json.loads(BASE.read_bytes()))
+    (directory / "recheck.json").write_text(json.dumps(quarantine), encoding="utf-8")
     # Apply the same reviewed facts as the Pages renderer before counting
     # coverage. A restored curated link must not be credited to this crawl.
     apply_listing_facts(payload)
@@ -136,7 +138,7 @@ def main():
                 raise ValueError("frontend refresh requires the exact published batch")
             output_tag += "-ui-" + subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], text=True).strip()
             replay = False
-            run("audit_pages_payload", "--payload", BASE)
+            # stage() revalidates the original snapshot and audits the refreshed data.
             if os.getenv("REPROCESS_LISTINGS") == "true":
                 payload = json.loads(BASE.read_bytes())
                 payload["generated_at"] = datetime.now(timezone.utc).isoformat()

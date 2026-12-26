@@ -270,15 +270,20 @@ _KEYBOARD = {
         r"individually adjustable RGB lighting|keyboard\s+light\b", re.I
     ),
 }
+# Intel's A-series and B570/B580 boards are separate from processor
+# graphics such as Arc 140V, B370 and B390. Do not infer from "Arc" alone.
+ARC_BOARD = r"(?<![a-z])arc(?:\(tm\)|tm|™)?\s*(?:a\d{3}m?|b5[78]0)(?![a-z0-9])"
+ARC_PROCESSOR = r"(?<![a-z])arc(?:\(tm\)|tm|™)?\s*(?:\d{3}[tv]|b3[79]0|graphics)(?![a-z0-9])"
 _DEDICATED = re.compile(
+    rf"(?:Intel(?:\(R\))?\s*)?{ARC_BOARD}|"
     r"独立显卡|独显(?!直连|切换)|独立(?=\s*[+/]\s*(?:集成|核芯|核心|集显|核显))|"
     r"(?<=[+/])\s*独立(?=[),;\s]|$)|"
     r"(?:NVIDIA\s+)?(?:GeForce\s*)?(?:RTX|GTX|MX)\s*(?:Pro\s*|A)?\d{3,4}(?:\s*Ti)?|"
     r"(?:AMD\s+)?(?:Radeon\s*)?RX\s*\d{3,4}\w*|(?:dedicated|discrete)\s+(?:GPU|graphics)", re.I
 )
 _INTEGRATED = re.compile(
-    r"核芯显卡|核心显卡|集成显卡|集显|核显|Iris\s+Xe|Intel\s+Arc\s+(?:\d{2,3}[TV]|Graphics)|"
-    r"(?:Intel(?:\(R\))?\s*)?(?:U?HD|Iris(?:\s+Pro|\s+Plus)?)\s*Graphics|"
+    rf"核芯显卡|核心显卡|集成显卡|集显|核显|Iris\s+Xe|{ARC_PROCESSOR}|"
+    r"(?<![a-z])(?:Intel(?:\(R\))?\s*)?(?:U?HD|Iris(?:\s+Pro|\s+Plus)?)\s*Graphics|"
     r"Intel(?:\(R\))?\s+(?:U?HD\b|Graphics)|(?:AMD\s*)?Radeon(?:\(TM\))?\s*"
     r"(?:\d{3,4}M\b|Graphics|Vega\s*\d+)|integrated\s+(?:GPU|graphics)", re.I
 )
