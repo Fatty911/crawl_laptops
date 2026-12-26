@@ -40,6 +40,11 @@ def make_session(cookie: str | None = None, *, before_request=None) -> requests.
         # urllib3 clones the retry policy on each attempt. The closure keeps
         # every clone on the same clock, after any server-requested backoff.
         def sleep(self, response=None):
+            deadline = getattr(before_request, "deadline", None)
+            if deadline is not None:
+                retry_after = self.get_retry_after(response) if response is not None else None
+                if time.monotonic() + (retry_after or self.get_backoff_time()) >= deadline:
+                    raise requests.Timeout("retry exceeds source deadline")
             super().sleep(response)
             before_request()
 
@@ -91,6 +96,29 @@ def get_html(
     soup._raw_response_content = response.content
     soup._raw_response_encoding = response.encoding
     return soup, response.url
+
+
+def detail_warning(error: Exception) -> str:
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    reason = f"http_{status}" if isinstance(status, int) else type(error).__name__
+    return f"detail_failed:{reason}"
+
+
+def unverified_detail(item: dict, warning: str) -> dict:
+    """A listing can be re-queued, but its advertising copy is not keyboard proof."""
+    item.update(crawl_warning=warning, numeric_keypad=None, keyboard_backlight=None)
+    return item
+
+
+def detail_delisted(html: BeautifulSoup) -> bool:
+    """Ignore notices about neighbouring or recommended products."""
+    markers = html.select("title, h1, .sku-name, .off-shelf, .product-status, #summary-stock")
+    texts = [tag.get_text(" ", strip=True) for tag in markers]
+    body = clean_text(html.get_text(" ", strip=True))
+    if len(body) <= 80:
+        texts.append(body)
+    return any(re.search(r"(?:该|此|本)?(?:商品|产品|机型)(?:已(?:经)?下[架市]|不存在)|已下[架市]$", t)
+               for t in texts)
 
 
 def clean_text(value: Any) -> str:
@@ -192,28 +220,219 @@ def infer_brand(title: str) -> str:
     return clean_text(title).split(" ", 1)[0][:24]
 
 
+_NEGATIVE = (
+    r"不支持|不具备|不提供|不配备|不包含|未配备|未配置|未搭载|未配|不配|不含|不带|取消|没有|无|非|否|"
+    r"不可以|不可(?:用|选配|选装|选|提供)?|不能|不具有|不适用|未支持|不含有|无法|缺少|缺失|不带有|不兼容|"
+    r"(?<!\d)×(?!\s*\d)|✗|×{2,}|\bwithout|\bno\b|\bnon[- ]?|\bnot\s+(?:available|supported|included|provided|equipped|present)|"
+    r"\bunavailable\b|\bunsupported\b|\babsent\b|false"
+)
+_OPTIONAL = r"可选配?|选配|选装|非标配|未标配|需另购|部分(?:型号|机型|版本|配置)(?:支持|配备|提供)?|○|optional|另购|需加购|需选购|可加装|按需定制"
+_UNKNOWN = r"未知|不详|未标明|未说明|未注明|暂无|未提供|待定|未披露|未公布|未确定|未标注|未确认|待核|不确定|未提及|待确认|按配置|看(?:具体)?(?:配置|机型|型号)|视(?:具体)?(?:配置|机型|型号)而定|unknown|not specified|n/?a"
+_STATUS = rf"(?P<unknown>{_UNKNOWN})|(?P<optional>{_OPTIONAL})|(?P<no>{_NEGATIVE})"
+_PREFIX = re.compile(
+    rf"(?:{_STATUS})\s*[:(]?\s*(?:(?:支持|配备|带有|带|的|内置|标配|独立显卡|独显)\s*)?$", re.I
+)
+_SUFFIX = re.compile(
+    rf"^\s*(?:充电|供电|接口|功能|视频输出)?\s*[:(]?\s*"
+    rf"(?:(?:均|全部|皆|都|两者|为|是|属于|支持|提供|配备|可用|标配|有|仅|需|is|are|both|available|supported)\s*[:(]?\s*){{0,5}}"
+    rf"(?:{_STATUS}|(?P<blank>[-—－]))(?=$|[\s),;。/、|.!]|项|件|配置|功能|版本|的|该|此)", re.I
+)
+_PORT_RATING = r"\d+(?:\.\d+)?\s*(?:[MGT](?:bit/s|b/s|bps)|[mk]?W(?:att)?s?|Hz)"
+_PORT_END = (rf"(?:\s*(?:接口|端口|功能|协议|输出|插槽|充电|供电|"
+             rf"{_PORT_RATING}|\(\s*{_PORT_RATING}\s*\))){{0,4}}")
+_PORT_VERSION = rf"(?:\s*(?!{_PORT_RATING})(?:v\s*)?\d(?:\.\d+)?[a-z]?(?![\da-z]))?"
+_USB4 = r"USB\s*4(?:\.0)?(?!\d)" + _PORT_END
+_CONNECTOR = (r"(?:(?:通过|基于|全功能)?\s*(?:USB(?:\s*[- ]?\s*(?:Type[- ]?)?C)?|Type\s*[- ]?\s*C)"
+              r"(?:接口|端口)?\s*(?:[-:的]\s*)?)?")
+_PD = _CONNECTOR + r"(?:(?<![a-z])PD(?![a-z])|Power\s+Delivery)" + _PORT_VERSION + _PORT_END
+_VIDEO = (_CONNECTOR + r"(?:视频输出|外接显示器|(?:HDMI|(?:mini\s*)?DisplayPort|(?<![a-z])DP(?![a-z]))"
+          + rf"(?!{_PORT_VERSION}\s*(?:接口\s*)?(?:输入|in(?:put)?\b))" + _PORT_VERSION + ")" + _PORT_END)
+_CAPABILITY = (
+    rf"(?:{_USB4}|{_PD}|{_VIDEO}|"
+    r"(?:独立)?数字小?键盘|小键盘|数字键区|键盘背光|背光键盘|背光|"
+    r"(?:全功能\s*)?(?:USB\s*[- ]?\s*)?Type\s*[- ]?\s*[AC]|USB\s*[- ]?\s*[AC]|"
+    r"USB(?:\s*[234](?:\.\d)?)?|VGA|DVI|RJ[- ]?45|以太网|网口|读卡器|"
+    r"(?:Thunderbolt|雷电|TB)(?:\s*[345](?:\.0)?)?|numeric\s+keypad|numpad|backlit\s+keyboard|"
+    r"keyboard\s+backlight)" + _PORT_END
+)
+_JOIN = r"\s*(?:和|及|与|或|以及|、|/|&|\+|and|or)\s*"
+_LEFT_MEMBER = re.compile(_CAPABILITY + _JOIN + "$", re.I)
+_RIGHT_MEMBER = re.compile(_JOIN + _CAPABILITY, re.I)
+_BOOL = {"yes": True, "no": False}
+_KEYBOARD = {
+    "numeric_keypad": re.compile(
+        r"(?:独立)?(?:数字小?键盘|数字键区|小键盘|数字区键盘)|独立数字键|"
+        r"num[\s-]?pad|(?:numeric|number)\s+(?:key)?pad", re.I
+    ),
+    "keyboard_backlight": re.compile(
+        r"键盘背光|(?:RGB\s*|LED\s*|单区|多区|白色|彩色|单色|全尺寸)?背光(?:式?键盘)?|"
+        r"RGB\s*键盘|backlit(?:\s+keyboard)?|(?:keyboard\s+)?backlight(?:ing)?|"
+        r"individually adjustable RGB lighting|keyboard\s+light\b", re.I
+    ),
+}
+_DEDICATED = re.compile(
+    r"独立显卡|独显(?!直连|切换)|独立(?=\s*[+/]\s*(?:集成|核芯|核心|集显|核显))|"
+    r"(?<=[+/])\s*独立(?=[),;\s]|$)|"
+    r"(?:NVIDIA\s+)?(?:GeForce\s*)?(?:RTX|GTX|MX)\s*(?:Pro\s*|A)?\d{3,4}(?:\s*Ti)?|"
+    r"(?:AMD\s+)?(?:Radeon\s*)?RX\s*\d{3,4}\w*|(?:dedicated|discrete)\s+(?:GPU|graphics)", re.I
+)
+_INTEGRATED = re.compile(
+    r"核芯显卡|核心显卡|集成显卡|集显|核显|Iris\s+Xe|Intel\s+Arc\s+(?:\d{2,3}[TV]|Graphics)|"
+    r"(?:Intel(?:\(R\))?\s*)?(?:U?HD|Iris(?:\s+Pro|\s+Plus)?)\s*Graphics|"
+    r"Intel(?:\(R\))?\s+(?:U?HD\b|Graphics)|(?:AMD\s*)?Radeon(?:\(TM\))?\s*"
+    r"(?:\d{3,4}M\b|Graphics|Vega\s*\d+)|integrated\s+(?:GPU|graphics)", re.I
+)
+
+
+def _state(states: set[str]) -> str:
+    known = states - {"unknown"}
+    if not known:
+        return "unknown"
+    return next(iter(known)) if len(known) == 1 else "conflict"
+
+
+_ASK = re.compile(r"是否|有无|能否|有没有|可否|是不是|支持与否|配备与否|会不会|能不能|带不带|支持不支持|"
+                  r"(?<![a-z])(?:does|do|is there|can it|are there|has it)\b", re.I)
+_ANSWER = re.compile(r"^\s*(?:[?]\s*)?[:=]\s*(是|有|支持|配备|具备|带有|标配|yes|true|1|否|无|没有|不支持|不具备|不配备|no|false|0)\s*$", re.I)
+
+
+def _unresolved_mention(left, right, feature):
+    """Do not convert a question or an unfamiliar restriction into a positive."""
+    prior = re.split(r"[,;。!?、|]", left)[-1]
+    following = re.split(r"[,;。!、|]", right, maxsplit=1)[0]
+    if re.search(r"是否|有无|有待|不一定|未必|能否|有没有|可否", prior[-12:] + following[:12]) or "?" in following:
+        return True
+    if re.match(r"^\s*[:(]?\s*(?:均|都|为|是|仅|暂|尚|目前|可能|并|is\s+|are\s+)*"
+                r"(?:不|未|无法|无此|非|缺|不可|待|另|需|或|视|因|仅限|根据|取决|not\b|without\b|unavailable)", following, re.I):
+        return True
+    if re.search(r"(?:未|不|不能|缺少|不含|无(?!冲)|选配|可选|需另购|仅部分|not\s+|without\s+)"
+                 r"(?:配有|具有|具备|配备|支持|提供|包含|带有|内置|独立|全尺寸|键盘|可用|的|\s){0,4}$", prior, re.I):
+        return True
+    if following.lstrip().startswith((":", "=")):
+        # A label followed by an arbitrary value is not itself an assertion.
+        value = following.lstrip()[1:].strip()
+        common = r"(?:是|有|支持|配备|标配|内置|带|可用|yes\b|true\b|1$)"
+        if feature in _KEYBOARD.values():
+            return not re.match(common + r"|亮|白色|全尺寸|单色|多色|RGB|LED|\d+档", value, re.I)
+        return not re.match(common + r"|[1-9]\d*\s*(?:个|组|台)$", value, re.I)
+    return False
+
+
+def _mentions(text: str, feature: re.Pattern) -> set[str]:
+    """Bind a qualifier to its own mention, never to the rest of the sentence."""
+    text = re.sub(r"(\d)\s+×", r"\1×", text)
+    states = set()
+    for match in feature.finditer(text):
+        before = text[max(0, match.start() - 128):match.start()]
+        after = text[match.end():match.end() + 128]
+        # Extend across coordinated capabilities only. A new assertion or a
+        # clause boundary ends the scope on either side.
+        left, right = before, after
+        while joined := _LEFT_MEMBER.search(left):
+            left = left[:joined.start()]
+        while joined := _RIGHT_MEMBER.match(right):
+            right = right[joined.end():]
+        # Interrogative labels are not assertions. Read an explicit answer
+        # after the label before treating 否 / 无 as negative predicates.
+        heading = re.split(r"[,;。!?|]", left)[-1]
+        answer = re.split(r"[,;。!|]", right, maxsplit=1)[0]
+        question = _ASK.search(heading) or _ASK.search(answer) or re.search(r"吗|呢|么[?]?|[?]", answer)
+        if question:
+            marker = _ANSWER.match(answer)
+            if marker:
+                states.add("yes" if marker[1].lower() in ("是", "有", "支持", "配备", "具备", "带有", "标配", "yes", "true", "1") else "no")
+            elif ":" in answer and (qualifier := _SUFFIX.match(answer)):
+                states.add("unknown" if qualifier.lastgroup == "blank" else qualifier.lastgroup)
+            else:
+                states.add("unknown")
+            continue
+        prefix = _PREFIX.search(left)
+        suffix = _SUFFIX.search(right)
+        # The heading in "键盘背光: 无背光" is not a second, positive claim.
+        if after.lstrip().startswith(":") and feature.search(re.split(r"[;,。|]", after, maxsplit=1)[0]):
+            continue
+        if feature is _KEYBOARD["numeric_keypad"] and re.search(r"虚拟|触控板|触摸板|外接", before[-5:]):
+            continue
+        if feature is _KEYBOARD["keyboard_backlight"] and "键盘" not in match[0]:
+            context = re.split(r"[,;。|]", before)[-1]
+            if re.search(r"(?:屏幕|显示屏|液晶|面板|屏|显示器|Mini[- ]?|screen|display)"
+                         r"(?:采用|使用|支持|为|的|配备|类型|技术|LED|\s|[:(])*$", context, re.I):
+                continue
+            if match[0].lower().startswith("led") and not re.search(r"键盘|keyboard", context, re.I):
+                continue
+        if feature is _PORT_CAPABILITIES.get("video_output") and (
+                re.match(r"^\s*[\d.]*\s*(?:输入|in(?:put)?\b)", after, re.I)
+                or re.search(r"(?:输入|input)(?:接口|端口)?\s*[:(]?\s*$", before, re.I)):
+            continue
+        if feature is _DEDICATED and re.search(r"(?:外接|外置|扩展坞|显卡坞)\s*$", before):
+            continue
+        if suffix or prefix:
+            for indicator in (prefix, suffix):
+                if indicator:
+                    states.add("unknown" if indicator.lastgroup == "blank" else indicator.lastgroup)
+        elif _unresolved_mention(left, right, feature):
+            states.add("unknown")
+        else:
+            states.add("yes")
+    return states
+
+
+def keyboard_states(text: str) -> dict[str, str]:
+    """Interpret one keyboard description, retaining disagreements and optional equipment."""
+    value = clean_text(text)
+    return {name: _state(_mentions(value, pattern)) for name, pattern in _KEYBOARD.items()}
+
+
 def keyboard_flags(description: str) -> tuple[bool | None, bool | None]:
-    text = clean_text(description)
-    numeric: bool | None = None
-    backlight: bool | None = None
-    if re.search(r"(无|不带|取消).{0,4}(数字小键盘|数字键盘|数字键区)", text):
-        numeric = False
-    elif re.search(r"(数字小键盘|独立数字键|数字键区|数字键盘)", text):
-        numeric = True
-    if re.search(r"(无|不带|取消).{0,4}(背光键盘|键盘背光)", text):
-        backlight = False
-    elif re.search(r"(背光键盘|键盘背光|RGB键盘|RGB背光)", text, re.I):
-        backlight = True
-    return numeric, backlight
+    states = keyboard_states(description)
+    return _BOOL.get(states["numeric_keypad"]), _BOOL.get(states["keyboard_backlight"])
+
+
+def keyboard_description(specs: dict) -> str:
+    return "；".join(
+        f"{key}: {value}" for key, value in specs.items()
+        if re.search(r"键盘|输入设备|数字键区|keyboard|numpad", key, re.I) and value
+    )
+
+
+_GPU_BUNDLE = re.compile(
+    r"双显卡\s*\((?=[^()]*?(?:独立|独显|RTX|GTX|Radeon\s*RX|discrete|dedicated))[^()]*\)", re.I
+)
+
+
+def gpu_state(*texts: str) -> str:
+    states = set()
+    reports = [clean_text(raw) for raw in texts]
+    discrete = r"(?:独立(?:显卡)?|独显|discrete|dedicated)"
+    integrated = r"(?:集成|核芯|核心|集显|核显|integrated)"
+    together = r"\s*(?:[+和与及]|and)\s*"
+    combined = any(re.search(
+        rf"双显卡\s*\([^)]*{discrete}|{discrete}{together}{integrated}|{integrated}{together}{discrete}",
+        report, re.I) for report in reports)
+    for report in reports:
+        for text in re.split(r"[;|]", report):
+            # Evaluate the whole parenthesized package first: a qualifier
+            # outside the parentheses applies to both names inside it.
+            bundle = _mentions(text, _GPU_BUNDLE)
+            if bundle == {"yes"}:
+                for match in _GPU_BUNDLE.finditer(text):
+                    inner = _mentions(match.group(0), _DEDICATED)
+                    if inner and inner != {"yes"}:
+                        bundle = inner
+                        break
+            dedicated = bundle | _mentions(_GPU_BUNDLE.sub(" ", text), _DEDICATED)
+            # A plus marks two installed adapters. A slash alone can separate
+            # two alternative versions; neither side resolves the other.
+            if not combined and "yes" in _mentions(text, _INTEGRATED):
+                if not dedicated or ("yes" in dedicated and ("+" not in text or "/" in text)):
+                    dedicated.add("no")
+            states.update(dedicated)
+    return _state(states)
 
 
 def gpu_fields(gpu_type: str, gpu: str) -> tuple[str, bool | None]:
-    text = clean_text(f"{gpu_type} {gpu}")
-    if re.search(r"(独立显卡|独显|RTX|GTX|Radeon\s+RX)", text, re.I):
-        return "dedicated", True
-    if re.search(r"(核芯显卡|核心显卡|集成显卡|集显|Iris|Intel\s+Arc\s+\d{2,3}[TV]?)", text, re.I):
-        return "integrated", False
-    return "unknown", None
+    state = gpu_state(gpu_type, gpu)
+    return {"yes": "dedicated", "no": "integrated"}.get(state, "unknown"), _BOOL.get(state)
 
 
 def absolute_url(base: str, href: str) -> str:
@@ -229,14 +448,52 @@ def text_from_spec(specs: dict[str, str], *names: str) -> str:
     return ""
 
 
+_LUMINANCE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:nits?|尼特|cd\s*/\s*m2|坎德拉/平方米)", re.I)
+_MODE = re.compile(r"SDR|典型|常规|普通|日常|持续|全屏|HDR|峰值|峰亮度|peak", re.I)
+
+
+def _brightness_readings(label: str, raw: str):
+    text = clean_text(raw)
+    if "亮度" in label and re.fullmatch(r"\d+(?:\.\d+)?", text):
+        text += "nit"
+    readings = list(_LUMINANCE.finditer(text))
+    prefix, suffix = [""] * len(readings), [""] * len(readings)
+    if not readings:
+        return
+    clauses = re.compile(r"[,;。/、|+\\\n]")
+    prefix[0] = clauses.split(text[:readings[0].start()])[-1]
+    suffix[-1] = clauses.split(text[readings[-1].end():], maxsplit=1)[0]
+    for i, (left, right) in enumerate(zip(readings, readings[1:])):
+        gap = text[left.end():right.start()]
+        # Keep a suffix on its own side of the delimiter, including when
+        # the next measurement has no mode at all. Do not split cd/m².
+        sections = clauses.split(gap)
+        if len(sections) > 1:
+            suffix[i], prefix[i + 1] = sections[0], sections[-1]
+        elif closing := re.match(r"\s*\([^)]*\)", gap):
+            suffix[i], prefix[i + 1] = closing[0], gap[closing.end():]
+        elif (_MODE.fullmatch(gap.strip()) and gap[-1:].isspace()
+              and not _MODE.search(prefix[i])):
+            suffix[i] = gap
+        elif len(labels := list(_MODE.finditer(gap))) >= 2:
+            suffix[i], prefix[i + 1] = gap[:labels[1].start()], gap[labels[1].start():]
+        else:
+            prefix[i + 1] = gap
+    for i, match in enumerate(readings):
+        modes = _MODE.findall(prefix[i] + " " + suffix[i]) or _MODE.findall(label)
+        hdr = any(re.search("HDR|峰|peak", mode, re.I) for mode in modes)
+        if float(match[1]) > 0:
+            yield ("hdr_brightness" if hdr else "brightness"), float(match[1])
+
+
+def _unique(values):
+    choices = {value for value in values if value is not None}
+    return next(iter(choices)) if len(choices) == 1 else None
+
+
 def extract_brightness(text: str) -> float | None:
-    """从规格文本提取屏幕亮度（nits）：SDR:500nits -> 500。"""
-    if not text:
-        return None
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:nit|nits|尼特)", text, re.I)
-    if m:
-        return float(m.group(1))
-    return None
+    """A peak/HDR reading cannot satisfy an SDR brightness threshold."""
+    return _unique(v for key, v in _brightness_readings("", text) if key == "brightness")
 
 
 def extract_storage_protocol(text: str) -> str:
@@ -254,18 +511,145 @@ def extract_storage_protocol(text: str) -> str:
     return ""
 
 
+def storage_counts(text):
+    """Return explicitly counted bays, not capacities, PCIe lanes or form factors."""
+    value = clean_text(text)
+    qualifiers = re.sub(r"(?<=\d)\s*×|×(?=\s*\d)", " ", value)
+    if re.search(_STATUS, qualifiers, re.I) or _ASK.search(qualifiers) or "?" in qualifiers:
+        return set()
+    bay = r"(?:M\.2(?:\s*2280)?(?:插槽|接口|硬盘位)?|硬盘(?:插槽|位)|SSD插槽)"
+    counts = {int(m[1]) for m in re.finditer(
+        rf"(?<![\d.])([1-9])\s*(?:个|×|x|块)\s*{bay}", value, re.I)}
+    counts.update(int(m[1]) for m in re.finditer(
+        rf"{bay}\s*[x×*:]\s*([1-9])(?=\s*(?:个|块|[,;、/()。]|$))", value, re.I))
+    if re.search(rf"(?:双|两个)\s*{bay}", value, re.I):
+        counts.add(2)
+    return counts
+
+
 def extract_storage_slots(text: str) -> int | None:
-    """从硬盘描述/接口文本提取 M.2 硬盘位数量。"""
-    if not text:
-        return None
-    value = str(text)
-    m = re.search(r"(\d+)\s*(?:个|×|x)\s*(?:M\.2|硬盘位)", value, re.I)
-    if m:
-        return int(m.group(1))
-    if re.search(r"双硬盘|两个硬盘|2\s*个硬盘", value, re.I):
-        return 2
-    if "M.2" in value and not re.search(r"\d+\s*个", value):
-        return 1
-    return None
+    return _unique(storage_counts(text))
+
+
+_PORT = re.compile(
+    r"接口|端口|USB|Type[-\s]?C|雷电|Thunderbolt|HDMI|DisplayPort|视频输出|外接显示器|PD(?:供电|充电)?|^ports?$", re.I
+)
+_TB = re.compile(r"(?:雷电|Thunderbolt|TB)\s*([345])(?:\.0)?(?!\d)", re.I)
+_LINK_RATE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*[Gg](?:bps|bit/s|b/s)")
+_PORT_CAPABILITIES = {
+    "usb4": re.compile(_USB4, re.I),
+    "usb_pd": re.compile(_PD, re.I),
+    "video_output": re.compile(_VIDEO, re.I),
+}
+
+
+def _spec_groups(specs: dict) -> dict[str, list[tuple[str, str]]]:
+    groups = {"display": [], "ports": [], "memory": [], "storage": []}
+    for key, raw in specs.items():
+        if re.search(r"存储|硬盘|固态|SSD|M\.2", key, re.I):
+            group = "storage"
+        elif "内存" in key and "显存" not in key:
+            group = "memory"
+        elif _PORT.search(key):
+            group = "ports"
+        elif re.search(r"亮度|屏幕|显示屏|面板|^HDR|^SDR", key, re.I) and "键盘" not in key:
+            group = "display"
+        else:
+            continue
+        for value in raw if isinstance(raw, list) else [raw]:
+            if isinstance(value, (str, float, int)) and clean_text(value):
+                groups[group].append((key, clean_catalog_text(value)))
+    return groups
+
+
+def _as_text(entries):
+    return "；".join(f"{k}: {v}" if k != "ports" else v for k, v in entries)
+
+
+def _memory_state(entries) -> bool | None:
+    states = set()
+    for key, value in entries:
+        text = key + ":" + value
+        if re.search(r"(?:不可|无法|不支持|不能|不允许)(?:内存)?(?:扩展|扩容|升级|更换)|无内存插槽", text):
+            states.add(False)
+        elif re.search(r"(?:可|支持)(?:内存)?(?:扩展|扩容|升级|更换)|预留.{0,5}内存插槽", text):
+            states.add(True)
+        elif re.search(r"扩展|扩容|升级", key):
+            if value in {"支持", "是", "可"}:
+                states.add(True)
+            elif value in {"不支持", "否", "无"}:
+                states.add(False)
+    return _unique(states)
+
+
+def _spec_values(groups) -> dict:
+    measurements = {"brightness": set(), "hdr_brightness": set()}
+    for key, text in groups["display"]:
+        for field, value in _brightness_readings(key, text):
+            measurements[field].add(value)
+    result = {field: _unique(values) for field, values in measurements.items()}
+    result["memory_expandable"] = _memory_state(groups["memory"])
+    result["storage_slots"] = _unique(n for key, text in groups["storage"] for n in storage_counts(f"{key}: {text}"))
+    ports = clean_text(_as_text(groups["ports"]))
+    # Parse qualifiers on names without interleaved power/speed or port
+    # counts. Read capacity and speed independently from the untouched text.
+    claims = re.sub(rf"\(?\s*{_PORT_RATING}\s*\)?", " ", ports, flags=re.I)
+    claims = re.sub(r"(?<![A-Za-z\d.])[1-9]\d*\s*(?:个|组|台|×|[xX*])\s*(?=[^\W\d_])", "", claims)
+    claims = re.sub(r"(?<=\w)\s*[×xX*]\s*[1-9]\d*(?![\d.])", "", claims)
+    for field, pattern in _PORT_CAPABILITIES.items():
+        result[field] = _BOOL.get(_state(_mentions(claims, pattern)))
+    versions, rates = [], []
+    # Lists joined by 、, + or 和 share the surrounding qualification.
+    for segment in re.split(r"[；;,，。|]", ports):
+        if (_ASK.search(segment) or "?" in segment or re.search(
+                _STATUS, re.sub(r"(?<=\d)\s*×|×(?=\s*\d)", " ", segment), re.I)):
+            continue
+        versions.extend(int(m[1]) for m in _TB.finditer(segment))
+        rates.extend(float(m[1]) for m in _LINK_RATE.finditer(segment))
+    result["thunderbolt_version"] = max(versions, default=None)
+    result["port_bandwidth_gbps"] = max(rates, default=None)
+    return result
+
+
+def specification_fields(specs: dict) -> dict:
+    """Extract measured display and explicitly stated expansion/port capabilities.
+
+    Also accepts an archived row containing only a list of ports. The fastest
+    advertised port is reported without assigning its speed to another port.
+    """
+    return _spec_values(_spec_groups(specs))
+
+
+def apply_keyboard_flags(item: dict, specs: dict) -> None:
+    keyboard = keyboard_description(specs)
+    evidence = item.setdefault("evidence", {})
+    evidence["numeric_keypad"] = evidence["keyboard_backlight"] = keyboard
+    item["keyboard_states"] = keyboard_states(keyboard)
+    item.update({name: _BOOL.get(state) for name, state in item["keyboard_states"].items()})
+
+
+def apply_specifications(item: dict, specs: dict) -> dict:
+    groups = _spec_groups(specs)
+    item.update(_spec_values(groups))
+    item["ports"] = [clean_text(part) for part in _as_text(groups["ports"]).split("；") if part]
+    evidence = item.setdefault("evidence", {})
+    for group, field in (("display", "brightness"), ("memory", "memory_expandable"),
+                         ("storage", "storage_slots"), ("ports", "ports")):
+        if groups[group]:
+            evidence[field] = _as_text(groups[group])
+    if item["hdr_brightness"] is not None:
+        evidence["hdr_brightness"] = evidence["brightness"]
+    for key in (*_PORT_CAPABILITIES, "thunderbolt_version", "port_bandwidth_gbps"):
+        if item[key] is not None:
+            evidence[key] = evidence["ports"]
+    gpu = _as_text([(key, value) for key, value in specs.items()
+                    if key in {"显卡", "显卡芯片", "显卡类型", "显卡型号", "独立显卡", "显示芯片", "GPU"}])
+    evidence["gpu"] = gpu or item.get("title", "")
+    evidence["dedicated_gpu"] = evidence["gpu"]
+    state = gpu_state(item.get("title"), gpu)
+    item["dedicated_gpu_state"] = state
+    item["dedicated_gpu"] = _BOOL.get(state)
+    item["gpu_type"] = {"yes": "dedicated", "no": "integrated"}.get(state, "unknown")
+    return clean_catalog_fields(item)
 
 

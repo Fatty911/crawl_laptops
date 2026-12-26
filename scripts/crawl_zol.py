@@ -26,9 +26,9 @@ try:
         parse_cpu_fields,
         parse_number,
         parse_price,
-        extract_brightness,
+        apply_keyboard_flags,
+        apply_specifications, detail_delisted, detail_warning, unverified_detail,
         extract_storage_protocol,
-        extract_storage_slots,
         text_from_spec,
         utc_now,
     )
@@ -47,9 +47,9 @@ except ModuleNotFoundError:
         parse_cpu_fields,
         parse_number,
         parse_price,
-        extract_brightness,
+        apply_keyboard_flags,
+        apply_specifications, detail_delisted, detail_warning, unverified_detail,
         extract_storage_protocol,
-        extract_storage_slots,
         text_from_spec,
         utc_now,
     )
@@ -166,7 +166,7 @@ def title_spec_fields(title: str) -> dict[str, Any]:
         re.I,
     )
     gpu = clean_text(gpu_match.group(1)) if gpu_match else ""
-    gpu_type, dedicated_gpu = gpu_fields("", gpu or title)
+    gpu_type, dedicated_gpu = gpu_fields("", title)
     screen_match = re.search(r"(\d{2}(?:\.\d+)?)\s*(?:英寸|吋|寸)", title)
     memory_match = re.search(r"(\d{1,3})\s*GB(?=[/+\s)]|$)", title, re.I)
     capacity_matches = re.findall(
@@ -212,43 +212,36 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
     item.update(title_spec_fields(item["title"]))
     match = re.search(r"/notebook/index(\d+)\.shtml", item["source_url"])
     if not match:
-        return item
+        return unverified_detail(item, "detail_specs_unavailable")
     product_id = match.group(1)
     # ZOL buckets product IDs by the ceiling of id / 1000:
     # product 2165921 lives under /2166/2165921/param.shtml.
     product_bucket = (int(product_id) + 999) // 1000
     param_url = f"{BASE_URL}/{product_bucket}/{product_id}/param.shtml"
+    item["spec_url"] = param_url
     try:
         detail, final_url = get_html(session, param_url, encoding="gb18030", delay=delay)
     except Exception as exc:  # a single product must not discard the ranking
-        item["crawl_warning"] = f"detail_failed:{type(exc).__name__}"
-        return item
+        return unverified_detail(item, detail_warning(exc))
+    item["spec_url"] = final_url
+    if detail_delisted(detail):
+        return unverified_detail(item, "detail_delisted")
 
-    # 原始 HTML 持久化：处理逻辑变更时只需重新 process，无需重爬
-        raw_dir = Path(os.environ.get("RAW_HTML_DIR", "data/raw_html"))
-        item["raw_html_saved"] = save_raw_response(detail, raw_dir / f"{product_id}.html")
+    raw_dir = Path(os.environ.get("RAW_HTML_DIR") or "data/raw_html")
+    item["raw_html_saved"] = save_raw_response(detail, raw_dir / f"{product_id}.html")
 
     specs = parse_specs(detail)
-    if item.get("gap_target") and not specs:
-        item["crawl_warning"] = "detail_specs_unavailable"
+    if not specs:
+        return unverified_detail(item, "detail_specs_unavailable")
     cpu_raw = text_from_spec(specs, "CPU型号", "处理器型号") or item["title"]
     cpu = extract_cpu_model(cpu_raw)
     cpu_brand, cpu_family = parse_cpu_fields(cpu_raw)
-    keyboard = text_from_spec(specs, "键盘描述", "键盘")
-    numeric_keypad, keyboard_backlight = keyboard_flags(keyboard)
-    gpu_type_raw = text_from_spec(specs, "显卡类型")
     gpu = text_from_spec(specs, "显卡芯片", "显卡型号") or item["gpu"]
-    gpu_type, dedicated_gpu = gpu_fields(gpu_type_raw, gpu)
     screen = text_from_spec(specs, "屏幕尺寸")
     memory = text_from_spec(specs, "内存容量")
     storage = text_from_spec(specs, "硬盘容量", "存储容量")
     battery = text_from_spec(specs, "电池容量", "电池类型")
     weight = text_from_spec(specs, "笔记本重量", "产品重量", "重量")
-    ports_text = "；".join(
-        value
-        for key, value in specs.items()
-        if any(token in key for token in ("数据接口", "视频接口", "音频接口", "其它接口"))
-    )
     product_form = clean_text(
         "；".join(
             value
@@ -262,17 +255,7 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
             "cpu_brand": cpu_brand,
             "cpu_family": cpu_family,
             "cpu_voltage_type": classify_cpu_voltage(cpu),
-            "numeric_keypad": (
-                numeric_keypad if numeric_keypad is not None else item["numeric_keypad"]
-            ),
-            "keyboard_backlight": (
-                keyboard_backlight
-                if keyboard_backlight is not None
-                else item["keyboard_backlight"]
-            ),
             "gpu": gpu,
-            "gpu_type": gpu_type,
-            "dedicated_gpu": dedicated_gpu,
             "screen_size": parse_number(screen) or item["screen_size"],
             "resolution": (
                 text_from_spec(specs, "屏幕分辨率", "分辨率") or item["resolution"]
@@ -284,17 +267,9 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
             "memory_gb": parse_capacity_gb(memory) or item["memory_gb"],
             "storage_gb": parse_capacity_gb(storage) or item["storage_gb"],
             "battery_wh": parse_battery_wh(battery) or item["battery_wh"],
-            "brightness": (
-                extract_brightness(text_from_spec(specs, "亮度", "屏幕亮度"))
-                or item.get("brightness")
-            ),
             "storage_protocol": (
                 extract_storage_protocol(text_from_spec(specs, "硬盘描述", "硬盘接口类型", "硬盘类型"))
                 or item.get("storage_protocol")
-            ),
-            "storage_slots": (
-                extract_storage_slots(text_from_spec(specs, "硬盘描述", "硬盘接口类型", "硬盘扩展"))
-                or item.get("storage_slots")
             ),
             "screen_type": (
                 text_from_spec(specs, "屏幕类型", "面板类型") or item.get("screen_type")
@@ -303,19 +278,15 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
                 text_from_spec(specs, "DCI-P3色域", "色域") or item.get("color_gamut")
             ),
             "weight_kg": parse_number(weight) or item["weight_kg"],
-            "ports": [clean_text(part) for part in re.split(r"[；;]", ports_text) if clean_text(part)],
             "product_form": product_form,
-            "spec_url": final_url,
             "evidence": {
-                "numeric_keypad": keyboard,
-                "keyboard_backlight": keyboard,
                 "cpu": cpu_raw,
-                "gpu": clean_text(f"{gpu_type_raw} {gpu}"),
                 "product_form": product_form,
             },
         }
     )
-    return item
+    apply_keyboard_flags(item, specs)
+    return apply_specifications(item, specs)
 
 
 def crawl(pages: int, max_items: int, delay: float) -> list[dict[str, Any]]:
@@ -483,7 +454,7 @@ def crawl_incremental(
             record = enrich_item(session, dict(item), human_delay(delay))
         except Exception as exc:
             record = dict(item)
-            record["crawl_warning"] = f"detail_failed:{type(exc).__name__}"
+            record["crawl_warning"] = detail_warning(exc)
         record["fetched_at"] = utc_now()
         enriched[key] = record
         if not record.get("crawl_warning") and key not in progress.processed_ids:

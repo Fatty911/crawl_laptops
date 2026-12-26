@@ -17,6 +17,8 @@ from urllib.parse import urlparse
 try:
     from scripts.crawler_utils import (
         USER_AGENTS,
+        apply_keyboard_flags,
+        apply_specifications, detail_delisted, detail_warning, unverified_detail,
         clean_text,
         get_html,
         gpu_fields,
@@ -39,6 +41,8 @@ try:
 except ModuleNotFoundError:
     from crawler_utils import (
         USER_AGENTS,
+        apply_keyboard_flags,
+        apply_specifications, detail_delisted, detail_warning, unverified_detail,
         clean_text,
         get_html,
         gpu_fields,
@@ -174,7 +178,7 @@ def title_spec_fields(title: str) -> dict[str, Any]:
         re.I,
     )
     gpu = clean_text(gpu_match.group(1)) if gpu_match else ""
-    gpu_type, dedicated_gpu = gpu_fields("", gpu or title)
+    gpu_type, dedicated_gpu = gpu_fields("", title)
     screen_match = re.search(r"(\d{2}(?:\.\d+)?)\s*(?:英寸|吋|寸)", title)
     memory_match = re.search(
         r"(?<!\d)(\d{1,3})\s*G(?:B)?\s*(?:内存|运行内存|RAM)?(?=[/+\s【(]|$)",
@@ -235,6 +239,7 @@ def enrich_item(
     detail_delay: float | None = None,
 ) -> dict[str, Any]:
     item.update(title_spec_fields(item["title"]))
+    item["spec_url"] = item["source_url"]
     try:
         # Rotate the UA per detail request and use the longer detail delay:
         # JD risk control correlates repeated identical UA bursts.
@@ -242,42 +247,24 @@ def enrich_item(
         effective_delay = detail_delay if detail_delay is not None else delay
         html, final_url = get_html(session, item["source_url"], delay=effective_delay)
     except Exception as exc:
-        item["crawl_warning"] = f"detail_failed:{type(exc).__name__}"
-        return item
+        return unverified_detail(item, detail_warning(exc))
     if is_risk_page(html, final_url):
-        item["crawl_warning"] = "detail_risk_verification"
-        item["spec_url"] = item["source_url"]
-        return item
+        return unverified_detail(item, "detail_risk_verification")
+    item["spec_url"] = final_url
+    if detail_delisted(html):
+        return unverified_detail(item, "detail_delisted")
     specs = parse_product_specs(html)
     if not specs:
-        item["crawl_warning"] = "detail_specs_unavailable"
-        item["spec_url"] = item["source_url"]
-        return item
-    page_text = clean_text(html.get_text(" ", strip=True))
+        return unverified_detail(item, "detail_specs_unavailable")
     cpu_raw = text_from_spec(specs, "CPU型号", "处理器", "处理器型号") or item["title"]
     cpu = extract_cpu_model(cpu_raw)
     cpu_brand, cpu_family = parse_cpu_fields(cpu_raw)
-    keyboard = "；".join(
-        value for key, value in specs.items() if "键盘" in key
-    )
-    # JD sometimes exposes these selling points only in the product description.
-    keyboard_probe = keyboard or " ".join(
-        re.findall(r".{0,20}(?:数字小键盘|数字键区|背光键盘|键盘背光).{0,20}", page_text)
-    )
-    numeric_keypad, keyboard_backlight = keyboard_flags(keyboard_probe)
-    gpu_type_raw = text_from_spec(specs, "显卡类型")
     gpu = text_from_spec(specs, "显卡型号", "显示芯片") or item["gpu"]
-    gpu_type, dedicated_gpu = gpu_fields(gpu_type_raw, gpu or item["title"])
     screen = text_from_spec(specs, "屏幕尺寸")
     memory = text_from_spec(specs, "内存容量")
     storage = text_from_spec(specs, "固态硬盘", "硬盘容量", "总容量")
     battery = text_from_spec(specs, "电池容量", "电池能量")
     weight = text_from_spec(specs, "产品净重", "笔记本重量", "产品重量", "重量")
-    ports = [
-        f"{key}: {value}"
-        for key, value in specs.items()
-        if any(token in key for token in ("接口", "USB", "雷电"))
-    ]
     product_form = clean_text(
         "；".join(
             value
@@ -292,17 +279,7 @@ def enrich_item(
             "cpu_brand": cpu_brand,
             "cpu_family": cpu_family,
             "cpu_voltage_type": classify_cpu_voltage(cpu),
-            "numeric_keypad": (
-                numeric_keypad if numeric_keypad is not None else item["numeric_keypad"]
-            ),
-            "keyboard_backlight": (
-                keyboard_backlight
-                if keyboard_backlight is not None
-                else item["keyboard_backlight"]
-            ),
             "gpu": gpu,
-            "gpu_type": gpu_type,
-            "dedicated_gpu": dedicated_gpu,
             "screen_size": parse_number(screen) or item["screen_size"],
             "resolution": (
                 text_from_spec(specs, "屏幕分辨率", "分辨率") or item["resolution"]
@@ -315,19 +292,15 @@ def enrich_item(
             "storage_gb": parse_capacity_gb(storage) or item["storage_gb"],
             "battery_wh": parse_battery_wh(battery) or item["battery_wh"],
             "weight_kg": parse_number(weight) or item["weight_kg"],
-            "ports": ports,
             "product_form": product_form,
-            "spec_url": final_url,
             "evidence": {
-                "numeric_keypad": keyboard_probe,
-                "keyboard_backlight": keyboard_probe,
                 "cpu": cpu_raw,
-                "gpu": clean_text(f"{gpu_type_raw} {gpu}"),
                 "product_form": product_form,
             },
         }
     )
-    return item
+    apply_keyboard_flags(item, specs)
+    return apply_specifications(item, specs)
 
 
 def crawl(
@@ -486,7 +459,7 @@ def crawl_incremental(
             record = enrich_item(session, dict(item), human_delay(delay), detail_delay)
         except Exception as exc:
             record = dict(item)
-            record["crawl_warning"] = f"detail_failed:{type(exc).__name__}"
+            record["crawl_warning"] = detail_warning(exc)
         record["fetched_at"] = utc_now()
         enriched[key] = record
         if record.get("crawl_warning"):

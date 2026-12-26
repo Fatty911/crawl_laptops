@@ -12,18 +12,20 @@ from typing import Any
 
 try:
     from scripts.crawler_utils import (
-        absolute_url, clean_text, clean_catalog_text, clean_catalog_fields, get_html, gpu_fields, infer_brand,
-        keyboard_flags, make_session, parse_battery_wh, parse_capacity_gb,
+        absolute_url, clean_text, clean_catalog_text, get_html, gpu_fields, infer_brand,
+        make_session, parse_battery_wh, parse_capacity_gb,
         parse_cpu_fields, parse_number, parse_price, text_from_spec, utc_now,
-        extract_brightness, extract_storage_protocol, extract_storage_slots,
+        apply_keyboard_flags,
+        apply_specifications, detail_delisted, detail_warning, unverified_detail, extract_storage_protocol,
     )
     from scripts.merge_data import classify_cpu_voltage, extract_cpu_model
 except ModuleNotFoundError:
     from crawler_utils import (
-        absolute_url, clean_text, clean_catalog_text, clean_catalog_fields, get_html, gpu_fields, infer_brand,
-        keyboard_flags, make_session, parse_battery_wh, parse_capacity_gb,
+        absolute_url, clean_text, clean_catalog_text, get_html, gpu_fields, infer_brand,
+        make_session, parse_battery_wh, parse_capacity_gb,
         parse_cpu_fields, parse_number, parse_price, text_from_spec, utc_now,
-        extract_brightness, extract_storage_protocol, extract_storage_slots,
+        apply_keyboard_flags,
+        apply_specifications, detail_delisted, detail_warning, unverified_detail, extract_storage_protocol,
     )
     from merge_data import classify_cpu_voltage, extract_cpu_model
 
@@ -289,7 +291,7 @@ def title_fields(title: str) -> dict[str, Any]:
         title, re.I,
     )
     gpu = clean_text(gpu_match.group(1)) if gpu_match else ""
-    gpu_type, dedicated_gpu = gpu_fields("", gpu or title)
+    gpu_type, dedicated_gpu = gpu_fields("", title)
     screen = re.search(r"(\d{2}(?:\.\d+)?)\s*(?:英寸|吋|寸)", title)
     memory = re.search(r"(\d{1,3})\s*GB(?=[/+\s)]|$)", title, re.I)
     storage = re.findall(r"(\d+(?:\.\d+)?)\s*(TB|GB)(?=[/+\s)]|$)", title, re.I)
@@ -314,60 +316,50 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
         detail_url = item["source_url"]
         if detail_url.endswith(".html") and not detail_url.endswith("_detail.html"):
             detail_url = detail_url[:-5] + "_detail.html"
+        item["spec_url"] = detail_url
         detail, final_url = get_html(session, detail_url, encoding="gb18030", delay=delay)
     except Exception as exc:
-        item["crawl_warning"] = f"detail_failed:{type(exc).__name__}"
-        return item
+        return unverified_detail(item, detail_warning(exc))
+    item["spec_url"] = final_url
+    if detail_delisted(detail):
+        return unverified_detail(item, "detail_delisted")
     price = listing_price(detail, final_url, item["source_url"])
     if price is not None:
         item.update(price=price, price_url=final_url, price_checked_at=utc_now())
     specs = parse_specs(detail)
-    if item.get("gap_target") and not specs:
-        item["crawl_warning"] = "detail_specs_unavailable"
-    detail_text = "；".join(f"{k}：{v}" for k, v in specs.items())
-    numeric, backlight = keyboard_flags(detail_text)
+    if not specs:
+        return unverified_detail(item, "detail_specs_unavailable")
     cpu_raw = text_from_spec(specs, "CPU型号", "处理器型号", "CPU") or item["title"]
     cpu = extract_cpu_model(cpu_raw)
     cpu_brand, cpu_family = parse_cpu_fields(cpu_raw)
-    gpu_type_raw = text_from_spec(specs, "显卡类型")
     gpu = text_from_spec(specs, "显卡芯片", "显卡型号") or item["gpu"]
-    gpu_type, dedicated_gpu = gpu_fields(gpu_type_raw, gpu)
-    ports_text = "；".join(v for k, v in specs.items() if "接口" in k)
     product_form = clean_text("；".join(v for k, v in specs.items() if k in {"产品类型", "产品定位", "产品特点", "包装清单"}))
     item.update(
         {
             "cpu": cpu, "cpu_brand": cpu_brand, "cpu_family": cpu_family,
             "cpu_voltage_type": classify_cpu_voltage(cpu),
-            "numeric_keypad": numeric if numeric is not None else item["numeric_keypad"],
-            "keyboard_backlight": backlight if backlight is not None else item["keyboard_backlight"],
-            "gpu": gpu, "gpu_type": gpu_type, "dedicated_gpu": dedicated_gpu,
+            "gpu": gpu,
             "screen_size": parse_number(text_from_spec(specs, "屏幕尺寸")) or item["screen_size"],
             "resolution": text_from_spec(specs, "屏幕分辨率", "分辨率") or item["resolution"],
             "refresh_rate": parse_number(text_from_spec(specs, "屏幕刷新率", "刷新率")) or item["refresh_rate"],
             "memory_gb": parse_capacity_gb(text_from_spec(specs, "内存容量")) or item["memory_gb"],
             "storage_gb": parse_capacity_gb(text_from_spec(specs, "硬盘容量", "存储容量")) or item["storage_gb"],
             "battery_wh": parse_battery_wh(text_from_spec(specs, "电池容量", "电池类型")) or item["battery_wh"],
-            "brightness": extract_brightness(text_from_spec(specs, "亮度", "屏幕亮度")) or item.get("brightness"),
             "storage_protocol": extract_storage_protocol(
                 text_from_spec(specs, "硬盘接口", "硬盘描述", "硬盘类型")
             ) or item.get("storage_protocol"),
-            "storage_slots": extract_storage_slots(
-                text_from_spec(specs, "硬盘接口", "硬盘描述", "硬盘扩展")
-            ) or item.get("storage_slots"),
             "screen_type": text_from_spec(specs, "屏幕类型", "面板类型") or item.get("screen_type"),
             "color_gamut": text_from_spec(specs, "色域", "DCI-P3色域") or item.get("color_gamut"),
             "weight_kg": parse_number(text_from_spec(specs, "笔记本重量", "产品重量", "重量")) or item["weight_kg"],
-            "ports": [clean_text(x) for x in re.split(r"[；;]", ports_text) if clean_text(x)],
-            "product_form": product_form, "spec_url": final_url,
+            "product_form": product_form,
             "evidence": {
-                "numeric_keypad": detail_text if numeric is not None else "",
-                "keyboard_backlight": detail_text if backlight is not None else "",
-                "cpu": cpu_raw, "gpu": clean_text(f"{gpu_type_raw} {gpu}"),
+                "cpu": cpu_raw,
                 "product_form": product_form,
             },
         }
     )
-    return clean_catalog_fields(item)
+    apply_keyboard_flags(item, specs)
+    return apply_specifications(item, specs)
 
 
 def _mihomo_controller_ready() -> bool:
@@ -592,7 +584,7 @@ def crawl_incremental(
             record = enrich_item(session, dict(item), human_delay(delay))
         except Exception as exc:
             record = dict(item)
-            record["crawl_warning"] = f"detail_failed:{type(exc).__name__}"
+            record["crawl_warning"] = detail_warning(exc)
         record["fetched_at"] = utc_now()
         enriched[key] = record
         if not record.get("crawl_warning") and key not in progress.processed_ids:

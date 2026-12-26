@@ -25,8 +25,8 @@ try:
     from scripts.crawler_utils import (
         absolute_url,
         clean_text,
-        gpu_fields,
-        keyboard_flags,
+        apply_keyboard_flags, apply_specifications, detail_delisted, detail_warning,
+        extract_storage_protocol, utc_now,
         make_session,
         parse_cpu_fields,
         text_from_spec,
@@ -35,8 +35,8 @@ except ModuleNotFoundError:
     from crawler_utils import (
         absolute_url,
         clean_text,
-        gpu_fields,
-        keyboard_flags,
+        apply_keyboard_flags, apply_specifications, detail_delisted, detail_warning,
+        extract_storage_protocol, utc_now,
         make_session,
         parse_cpu_fields,
         text_from_spec,
@@ -64,6 +64,9 @@ def fetch(session: Any, url: str, *, retries: int = 3, delay: float = 1.0) -> st
             return str(soup)
         except Exception as exc:  # noqa: BLE001
             last = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status in {401, 403, 404, 410, 429} or attempt == retries:
+                break
             wait = 3 * (2 ** (attempt - 1))
             print(
                 f"fetch {url} attempt {attempt}/{retries} failed: "
@@ -71,7 +74,7 @@ def fetch(session: Any, url: str, *, retries: int = 3, delay: float = 1.0) -> st
                 file=sys.stderr,
             )
             time.sleep(wait)
-    raise RuntimeError(f"fetch failed after {retries} attempts: {url}: {last}")
+    raise RuntimeError(f"fetch failed: {url}") from last
 
 
 def parse_list(html: str) -> list[str]:
@@ -96,14 +99,10 @@ def parse_attr_specs(detail_html: str) -> dict[str, str]:
     返回 {"CPU型号": "i9-13900HX", "屏幕规格": "16英寸 UHD 4K 电竞屏", ...}
     """
     specs: dict[str, str] = {}
-    idx = detail_html.find('id="tab_attr"')
-    if idx < 0:
-        return specs
-    seg = detail_html[idx:idx + 8000]
-    for m in re.finditer(r'<li title="([^"]+)">', seg):
-        item = m.group(1)
-        if "：" in item:
-            key, value = item.split("：", 1)
+    for node in BeautifulSoup(detail_html, "html.parser").select("#tab_attr li[title]"):
+        item = clean_text(node["title"])
+        if ":" in item:
+            key, value = item.split(":", 1)
             specs[key.strip()] = value.strip()
     return specs
 
@@ -217,24 +216,22 @@ def is_plausible_price(price: float | None) -> bool:
 def parse_product(html: str, item: dict[str, Any]) -> dict[str, Any]:
     """Enrich one SKU from its product detail page (spec table)."""
     soup = BeautifulSoup(html, "html.parser")
-    specs: dict[str, str] = {}
+    if detail_delisted(soup):
+        return {"crawl_warning": "detail_delisted", "spec_url": item.get("source_url")}
+    specs = parse_attr_specs(html)
     for row in soup.select("tr, .spec-item, .parameter-row, li.param"):
         cells = row.find_all(["td", "th", "dt", "dd", "span"])
         texts = [clean_text(c.get_text(" ", strip=True)) for c in cells if c.get_text(strip=True)]
         if len(texts) >= 2:
             specs[texts[0]] = texts[1]
-    all_text = soup.get_text(" ", strip=True)
 
     title = item.get("title", "")
     cpu_raw = text_from_spec(specs, "处理器", "CPU", "CPU型号") or title
     cpu_brand, cpu_family = parse_cpu_fields(cpu_raw)
     memory = text_from_spec(specs, "内存容量", "内存", "内存大小")
     storage = text_from_spec(specs, "硬盘容量", "存储", "固态硬盘")
-    gpu_raw = text_from_spec(specs, "显卡", "显卡类型", "GPU")
-    gpu_type, dedicated_gpu = gpu_fields(gpu_raw, title)
+    gpu_raw = text_from_spec(specs, "显卡", "显卡型号", "独立显卡", "显卡类型", "GPU")
     screen = text_from_spec(specs, "屏幕尺寸", "屏幕")
-    keyboard = text_from_spec(specs, "键盘标准", "键盘") or all_text[:2000]
-    numeric_keypad, keyboard_backlight = keyboard_flags(keyboard)
     refresh = text_from_spec(specs, "刷新率", "屏幕刷新率")
     resolution = text_from_spec(specs, "分辨率", "屏幕分辨率")
 
@@ -253,29 +250,26 @@ def parse_product(html: str, item: dict[str, Any]) -> dict[str, Any]:
     if sto_match and sto_match.group(2).upper() == "TB":
         storage_gb = (storage_gb or 0) * 1024
 
-    return {
+    result = {
+        "title": title,
+        "spec_url": item.get("source_url"),
         "cpu": cpu_raw,
         "cpu_brand": cpu_brand,
         "cpu_family": cpu_family,
-        "numeric_keypad": numeric_keypad,
-        "keyboard_backlight": keyboard_backlight,
         "gpu": gpu_raw,
-        "gpu_type": gpu_type,
-        "dedicated_gpu": dedicated_gpu,
         "screen_size": _num(screen),
         "refresh_rate": _num(refresh),
         "resolution": resolution or "",
         "memory_gb": memory_gb,
         "storage_gb": storage_gb,
-        "keyboard": keyboard[:200],
         "evidence": {
-            "numeric_keypad": keyboard[:200],
-            "keyboard_backlight": keyboard[:200],
             "cpu": cpu_raw,
-            "gpu": gpu_raw,
             "product_form": BARE_BONE_FORM,
         },
     }
+    apply_keyboard_flags(result, specs)
+    result["keyboard"] = result["evidence"]["numeric_keypad"]
+    return apply_specifications(result, specs)
 
 
 def crawl(session: Any, output: str, max_items: int, delay: float) -> int:
@@ -316,42 +310,25 @@ def crawl(session: Any, output: str, max_items: int, delay: float) -> int:
                 "source_product_id": title,
                 "source_rank": len(items) + 1,
                 "source_ranks": [len(items) + 1],
-                "fetched_at": None,
+                "fetched_at": utc_now(),
             }
             # enrich detail page（规格 JS 渲染：缺少键盘规格时保持未知）
+            detail_html = ""
             try:
                 detail_html = fetch(session, card["url"], delay=delay) if card["url"] else ""
                 if detail_html:
                     record.update(parse_product(detail_html, record))
+                    if record.get("crawl_warning") == "detail_delisted":
+                        detail_html = ""
             except RuntimeError as exc:
                 print(f"detail failed {card['url']}: {exc}", file=sys.stderr)
-                record["crawl_warning"] = "detail_failed"
+                record["crawl_warning"] = detail_warning(exc.__cause__ or exc)
             # SKU 配置解析：data-spec-value-name 含每 SKU 的显卡/屏幕/内存/存储
             try:
                 if detail_html:
                     _skus = parse_sku_configs(detail_html)
                     if _skus:
-                        # 用默认 SKU 的配置（首组组合）；SKU 级数据存 skus 字段供前端展开
-                        _s0 = _skus[0]
-                        if _s0.get("gpu_raw") and not record.get("gpu"):
-                            _g = _s0["gpu_raw"]
-                            _gm = re.match(r"(RTX\s?\d{4,5}|GTX\s?\d{4}|RX\s?\d{4}|Arc\s?\d+)", _g, re.I)
-                            if _gm:
-                                record["gpu"] = _gm.group(1).replace(" ", "")
-                                record["gpu_type"] = "dedicated"
-                                record["dedicated_gpu"] = True
-                            _sm = re.search(r"(\d+(?:\.\d+)?)K屏", _g)
-                            if _sm:
-                                record["resolution"] = _sm.group(1) + "K"
-                            _scm = re.search(r"(\d+(?:\.\d+)?)英寸|(\d+(?:\.\d+)?)吋", _g)
-                            if _scm and not record.get("screen_size"):
-                                record["screen_size"] = float(_scm.group(1) or _scm.group(2))
-                        if _s0.get("mem_raw") and not record.get("memory_gb"):
-                            _mm = re.match(r"(\d+)G\+(\d+)TB?", _s0["mem_raw"])
-                            if _mm:
-                                record["memory_gb"] = float(_mm.group(1))
-                                record["storage_gb"] = float(_mm.group(2)) * 1024
-                        # 全部 SKU 配置存起来（前端 SKU 展开）
+                        # Selector combinations are alternatives, not proof of the selected SKU.
                         record["sku_configs"] = [
                             {"gpu": s.get("gpu_raw", ""), "memory": s.get("mem_raw", "")}
                             for s in _skus
@@ -397,13 +374,6 @@ def crawl(session: Any, output: str, max_items: int, delay: float) -> int:
                             _proto = extract_storage_protocol(_asto)
                             if _proto:
                                 record["storage_protocol"] = _proto
-                        _agpu = _attrs.get("独立显卡", "")
-                        if _agpu and not record.get("gpu"):
-                            _gm2 = re.search(r"(GeForce[^\s]*|RTX\s?\d{4,5}|GTX\s?\d{4}|RX\s?\d{4}|Arc\s?\d+)", _agpu, re.I)
-                            if _gm2:
-                                record["gpu"] = _gm2.group(1).replace(" ", "")
-                                record["gpu_type"] = "dedicated"
-                                record["dedicated_gpu"] = True
                         # 老机型规格表无 CPU型号键：从 meta content 描述提取（如 "i7-8750H处理器"）
                         if not re.search(r"\d{3,5}", _cur_cpu):
                             _mdesc2 = re.search(r'<meta content="([^"]{100,})"', detail_html)
@@ -459,31 +429,8 @@ def crawl(session: Any, output: str, max_items: int, delay: float) -> int:
                 record["cpu_brand"] = ""
                 record["cpu_family"] = ""
             m_gpu = re.search(r"(RTX\s?\d{4,5}|GTX\s?\d{4}|RX\s?\d{4}|Arc\s?\d+)", title, re.I)
-            if not m_gpu:
-                # 裸数字 GPU（"4090游戏本"/"5060"）：补 RTX 前缀
-                # 排除 CPU 数字（5 位 i7-13900HX 等）和年份
-                _m = re.search(r"(?<![0-9A-Za-z])(\d{4}0?(?:Ti)?)(?![0-9A-Za-z])", title)
-                if _m:
-                    _g = _m.group(1)
-                    if _g in ("13900", "14900", "13620", "14650", "13700", "14700", "7945", "8945", "8845", "7840", "7940", "7735", "8840", "8940", "7940"):
-                        _m = None
-                if _m:
-                    record["gpu"] = "RTX " + _m.group(1)
-                    record["gpu_type"] = "dedicated"
-                    record["dedicated_gpu"] = True
-            if m_gpu:
+            if m_gpu and not record.get("gpu") and record.get("dedicated_gpu") is True:
                 record["gpu"] = m_gpu.group(1).replace(" ", "")
-                record["gpu_type"] = "dedicated"
-                record["dedicated_gpu"] = True
-            # 游戏本类目独显默认：机械师列表来自"电竞游戏本"分类（独显游戏本），
-            # 除非标题明确"集显/核显"（如 曙光16S 集显版）
-            if record.get("dedicated_gpu") is None:
-                if re.search(r"集显|核显|集成显卡", title):
-                    record["dedicated_gpu"] = False
-                    record["gpu_type"] = "integrated"
-                else:
-                    record["dedicated_gpu"] = True
-                    record["gpu_type"] = "dedicated"
 
             # CPU 家族前缀补全（独立）：CPU 字段纯数字（如 7435H）时，从标题家族词补前缀
             # （R7-7435H / i9-13620H / U7-275HX）——用户要求必须带家族

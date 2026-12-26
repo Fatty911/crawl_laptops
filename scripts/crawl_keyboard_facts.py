@@ -6,14 +6,14 @@
   1. HP 中国官网 hpstore.cn —— dd data-th="键盘" 结构化规格表
   2. 机械革命官网 mechrevo.com —— 产品详情页文本（键盘特性描述）
 
-每条 fact 含 series/size_inch 匹配键，merge_data.py 用它们在爬虫证据
-缺失时按 "系列+尺寸" 精确匹配补键盘事实（型号级事实，非猜测）。
+每条事实按单个厂商页面及其具体机型保存，禁止跨页面拼接证据。
 
 用法: python scripts/crawl_keyboard_facts.py --output config/keyboard_facts.json
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import re
 import sys
@@ -37,20 +37,10 @@ HP_LIST_URLS = [
 
 MECHREVO_HOME = "https://www.mechrevo.com/cn/"
 
-NUMERIC_KEYPAD_PATTERNS = [
-    r"数字键盘", r"数字小键盘", r"小键盘", r"numpad", r"numeric\s+keypad",
-    r"带数字", r"含数字", r"数字区", r"数字键区",
-]
-NO_KEYPAD_PATTERNS = [
-    r"无数字键盘", r"无小键盘", r"without\s+(?:numeric\s+)?keypad", r"no\s+(?:numeric\s+)?keypad",
-]
-BACKLIGHT_PATTERNS = [
-    r"背光键盘", r"背光", r"backlit", r"backlight", r"RGB键盘", r"rgb\s*backlit",
-    r"防泼溅背光", r"白色背光", r"单色背光",
-]
-NO_BACKLIGHT_PATTERNS = [
-    r"无背光", r"non[-\s]?backlit", r"no\s+backlight",
-]
+if __package__:
+    from .crawler_utils import keyboard_states
+else:
+    from crawler_utils import keyboard_states
 
 BRAND_PREFIXES = [
     "惠普 (HP)", "惠普(HP)", "惠普", "HP", "机械革命", "MECHREVO",
@@ -79,19 +69,10 @@ def clean(text: str) -> str:
 
 
 def parse_keyboard(text: str) -> dict:
-    """从键盘规格文本解析数字键盘/背光。返回 (numeric_keypad, keyboard_backlight)。"""
-    lowered = text.lower()
-    numeric = None
-    backlight = None
-    if re.search(r"|".join(NO_KEYPAD_PATTERNS), lowered, re.I):
-        numeric = False
-    if re.search(r"|".join(NUMERIC_KEYPAD_PATTERNS), lowered, re.I):
-        numeric = True
-    if re.search(r"|".join(NO_BACKLIGHT_PATTERNS), lowered, re.I):
-        backlight = False
-    if re.search(r"|".join(BACKLIGHT_PATTERNS), lowered, re.I):
-        backlight = True
-    return {"numeric_keypad": numeric, "keyboard_backlight": backlight}
+    """Keep all five evidence states as well as the old nullable Booleans."""
+    states = keyboard_states(text)
+    return {"keyboard_states": states,
+            **{name: {"yes": True, "no": False}.get(state) for name, state in states.items()}}
 
 
 def extract_series(model: str) -> str:
@@ -169,15 +150,15 @@ def crawl_hp() -> list[dict]:
                     kb_texts.append(val)
         kb_text = "；".join(kb_texts)
         parsed = parse_keyboard(kb_text)
-        if parsed["numeric_keypad"] is None and parsed["keyboard_backlight"] is None:
+        model = clean(title.split("|")[0])[:160]
+        if not model:
             continue
-        model = clean(title.split("|")[0].split("-")[0])[:80]
         fact = {
             "model": model,
             "series": extract_series(model),
             "size_inch": extract_size_inch(model),
             "page_url": url,
-            "keyboard_text": kb_text[:200],
+            "keyboard_text": kb_text,
             "source": "hp-official",
             **parsed,
         }
@@ -214,11 +195,11 @@ def crawl_mechrevo() -> list[dict]:
                 kb_chunks.append(chunk)
             if len(kb_chunks) >= 6:
                 break
-        kb_text = "；".join(kb_chunks)[:300]
+        kb_text = "；".join(kb_chunks)
         parsed = parse_keyboard(kb_text)
-        if parsed["numeric_keypad"] is None and parsed["keyboard_backlight"] is None:
+        model = clean(title.split("|")[0])[:160]
+        if not model:
             continue
-        model = clean(title.split("|")[0])[:80]
         fact = {
             "model": model,
             "series": extract_series(model),
@@ -236,28 +217,13 @@ def crawl_mechrevo() -> list[dict]:
 
 
 def merge_duplicate_facts(facts: list[dict]) -> list[dict]:
-    """按 series+size_inch 合并重复条目：键盘文本拼接，布尔值取更确定者。"""
-    merged: dict[tuple, dict] = {}
-    order: list[tuple] = []
+    """Do not splice two configured products into one official observation."""
+    unique = {}
+    now = datetime.now(timezone.utc).isoformat()
     for fact in facts:
-        key = (fact["series"], fact["size_inch"], fact["source"])
-        if key not in merged:
-            merged[key] = dict(fact)
-            order.append(key)
-            continue
-        prev = merged[key]
-        prev["keyboard_text"] = "；".join(
-            t for t in (prev.get("keyboard_text", ""), fact.get("keyboard_text", ""))
-            if t and t not in prev.get("keyboard_text", "")
-        )
-        for field in ("numeric_keypad", "keyboard_backlight"):
-            if prev.get(field) is None and fact.get(field) is not None:
-                prev[field] = fact[field]
-        urls = prev.get("page_urls") or [prev.get("page_url")]
-        if fact.get("page_url") not in urls:
-            urls.append(fact["page_url"])
-        prev["page_urls"] = urls
-    return [merged[key] for key in order]
+        key = (fact["page_url"], fact["model"], fact["keyboard_text"])
+        unique.setdefault(key, {"checked_at": now, **fact})
+    return list(unique.values())
 
 
 def main() -> int:
