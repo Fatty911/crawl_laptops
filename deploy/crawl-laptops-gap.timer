@@ -1,9 +1,11 @@
 [Unit]
-Description=Temporary daytime laptop source coverage (December 2026)
+Description=Bounded daytime laptop evidence refresh after each increment
 
 [Timer]
 # Draw a new offset per firing, centred on 08:30 Beijing time.
 OnCalendar=2026-12-13..15,17..20 08:25:00 Asia/Shanghai
+OnCalendar=2026-12-27..29 08:25:00 Asia/Shanghai
+OnCalendar=2027/1-*-02..04,17..19 08:25:00 Asia/Shanghai
 RandomizedDelaySec=10min
 FixedRandomDelay=no
 AccuracySec=1s

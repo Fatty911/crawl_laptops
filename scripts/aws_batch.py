@@ -18,7 +18,27 @@ BEIJING = timezone(timedelta(hours=8))
 GAP_START = (8, 25)
 INCREMENT_START = (10, 30)
 GAP_DAYS = ("20261213", "20261214", "20261215", "20261217", "20261218", "20261219", "20261220")
+BRIDGE_DAYS = ("20261227", "20261228", "20261229")
 ENCODING = dict(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def gap_slot(day):
+    """Keep frozen campaigns replayable. Allow three daytime passes after each increment."""
+    if day in GAP_DAYS:
+        return GAP_DAYS.index(day)
+    if day in BRIDGE_DAYS:
+        return len(GAP_DAYS) + BRIDGE_DAYS.index(day)
+    if not isinstance(day, str) or not re.fullmatch(r"[0-9]{8}", day):
+        return None
+    try:
+        date = datetime.strptime(day, "%Y%m%d")
+    except ValueError:
+        return None
+    if date.year < 2027 or date.day not in (2, 3, 4, 17, 18, 19):
+        return None
+    # Keep rotating the focus pages even across a new month or year.
+    return (len(GAP_DAYS) + len(BRIDGE_DAYS) + (date.year - 2027) * 72
+            + (date.month - 1) * 6 + (date.day - 2 if date.day < 16 else date.day - 14))
 
 
 def period(now):
@@ -79,7 +99,7 @@ def check_batch(data, expected, cycle, commit):
         raise ValueError("missing batch timezone")
     if batch.get("kind") == "gap":
         local = started.astimezone(BEIJING)
-        if (cycle not in GAP_DAYS or cycle != local.strftime("%Y%m%d")
+        if (gap_slot(cycle) is None or cycle != local.strftime("%Y%m%d")
                 or not GAP_START <= (local.hour, local.minute) < (15, 31)
                 or not re.fullmatch("[a-f0-9]{64}", batch.get("baseline_sha256", ""))):
             raise ValueError("invalid daily gap window or baseline")
