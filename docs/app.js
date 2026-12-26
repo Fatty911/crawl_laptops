@@ -39,28 +39,50 @@
   const display = (value, suffix = "") =>
     value === null || value === undefined || value === "" ? "—" : `${escapeHtml(value)}${suffix}`;
 
-  const quote = (item) => [item.price, item.historical_price].find(
-    n => typeof n === "number" && Number.isFinite(n) && n > 0
-  );
-  const priceLabel = (item) => {
-    if (!quote(item)) return "";
-    if (!(item.price > 0)) return "ZOL 历史报价 · 2026-08";
-    const date = item.price_checked_at ? " · " + stamp(item.price_checked_at).slice(0, 10) : "";
-    const label = "参考报价" + date;
-    return /^https:\/\/(?:product\.pconline\.com\.cn|detail\.zol\.com\.cn|item\.jd\.com)\//i.test(item.price_url)
-      ? `<a href="${escapeHtml(item.price_url)}" target="_blank" rel="noopener">${label}</a>` : label;
-  };
-  const stamp = (iso) => {
-    if (!iso || !Number.isFinite(Date.parse(iso))) return "待更新";
-    return new Intl.DateTimeFormat("sv-SE", {
-      timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", hourCycle: "h23"
-    }).format(new Date(iso));
-  };
+  const priceKinds = { retail: "商城价", reference: "参考价", historical: "历史价" };
+  const offerTime = offer => /^\d{4}-\d\d-\d\d(?:T|$)/.test(offer.checked_at) ? Date.parse(offer.checked_at) : NaN;
+  function recent(offer, now = Date.now()) {
+    const age = now - offerTime(offer);
+    return (offer.kind === "retail" || offer.kind === "reference") && age >= 0 && age <= 30 * 86400000;
+  }
+
+  // The same observation drives the displayed amount, the budget and both sort directions.
+  function offersFor(item) {
+    const rows = item.offers?.length ? item.offers : [
+      { price: item.price, kind: "reference", url: item.price_url, checked_at: item.price_checked_at },
+      { price: item.historical_price, kind: "historical", source: "ZOL", checked_at: "2026-08" },
+    ];
+    return rows.filter(row => Number.isFinite(row?.price) && row.price > 0)
+      .sort((a, b) => Number(recent(b)) - Number(recent(a)) ||
+        (offerTime(b) || 0) - (offerTime(a) || 0) || Number(b.kind === "retail") - Number(a.kind === "retail"));
+  }
+  function selectedOffer(item, mode = state.filters.priceMode) {
+    return offersFor(item).find(row => mode !== "recent" || recent(row));
+  }
+  const quote = item => selectedOffer(item)?.price;
+  function evidenceLink(url, label) {
+    const safe = typeof url === "string" && /^https:\/\/(?:product\.pconline\.com\.cn|detail\.zol\.com\.cn|item\.jd\.com|www\.machenike\.com|www\.hpstore\.cn|www\.mechrevo\.com)\/[^\s\\]*$/i.test(url);
+    return safe ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)} ↗</a>` : escapeHtml(label);
+  }
+  function observationDate(value) {
+    return /^\d{4}-\d\d$/.test(value) ? value : stamp(value).slice(0, 10);
+  }
+  function priceLabel(item) {
+    const row = selectedOffer(item);
+    if (!row) return "";
+    const label = recent(row) ? priceKinds[row.kind] : "历史价";
+    return evidenceLink(row.url, [label, row.source, row.checked_at ? observationDate(row.checked_at) : "核价日期未知"].filter(Boolean).join(" · "));
+  }
+  const dateFormatter = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  });
+  const stamp = iso => iso && Number.isFinite(Date.parse(iso)) ? dateFormatter.format(new Date(iso)) : "待更新";
+  const amountFormatter = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
   const money = (value) => {
     const number = Number(value);
     return Number.isFinite(number) && number > 0
-      ? `¥${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 }).format(number)}`
+      ? `¥${amountFormatter.format(number)}`
       : "暂无报价";
   };
 
@@ -69,7 +91,8 @@
     cpu_family: () => selectField("cpuFamily", "CPU 系列", [["", "全部"]]) +
       selectField("cpuModel", "CPU 型号", [["", "全部"]]),
     gpu_type: () => selectField("gpuType", "显卡类型", [
-      ["", "全部"], ["dedicated", "带独立显卡"], ["integrated", "不带独立显卡"]
+      ["", "全部"], ["dedicated", "带独立显卡"], ["integrated", "不带独立显卡"],
+      ["optional", "独显选配"], ["conflict", "显卡信息冲突"]
     ]),
     gpu: () => selectField("gpuModel", "显卡型号", [["", "全部"]]),
     screen_size: () => numberField("screenMin"),
@@ -86,7 +109,7 @@
       '<label class="field">接口关键词<input data-filter="portText" type="search" placeholder="USB / HDMI"></label>',
     price: () => rangeField("priceMin", "priceMax", "价格区间", "¥"),
     brand: () => selectField("brand", "品牌", [["", "全部"]]),
-    multi_source: () => checkField("multiOnly", "仅多源交叉验证", false),
+    multi_source: () => checkField("multiOnly", "仅多源商品链接", false),
   };
 
   function selectField(key, label, options) {
@@ -98,7 +121,7 @@
   const ranges = {
     screen: ["screen_size", "屏幕尺寸", "英寸"], refresh: ["refresh_rate", "刷新率", "Hz"],
     memory: ["memory_gb", "内存", "GB"], storage: ["storage_gb", "存储", "GB"],
-    battery: ["battery_wh", "电池容量", "Wh"], brightness: ["brightness", "亮度", "nits"],
+    battery: ["battery_wh", "电池容量", "Wh"], brightness: ["brightness", "常规亮度", "nits"],
     price: ["price", "价格", "¥"],
   };
 
@@ -138,9 +161,41 @@
     return pattern && typeof url === "string" && pattern.test(url) ? url : "";
   }
 
+  const multiLinked = item => new Set((item.atomic_source_names || []).filter(s => listingUrl(item, s))).size >= 2;
+  const official = item => item.official_verified === true || (item.keyboard_fact_sources || []).some(s => typeof s === "string" && s.trim());
+  const gpuConflict = item => item.gpu_conflict === true || item.dedicated_gpu_state === "conflict" ||
+    Boolean(item.conflicts?.gpu || item.conflicts?.dedicated_gpu);
+  const disputed = item => gpuConflict(item) || Object.keys(item.conflicts || {}).length > 0;
+
+  const yesNo = [["", "不限"], ["yes", "支持"], ["no", "不支持"], ["unknown", "未标明"]];
+  const common = {
+    priceMode: ["报价时效", [["", "包含历史价"], ["recent", "仅近 30 天"], ["missing", "仅无报价"]]],
+    proof: ["来源核验", [["", "不限"], ["verified", "多源参数互证"], ["official", "官网核验"], ["conflict", "参数待核"]]],
+    hdr_brightness: ["HDR 峰值", [["", "不限"], ["400", "≥ 400 nit"], ["600", "≥ 600 nit"], ["1000", "≥ 1000 nit"]]],
+    thunderbolt_version: ["雷电版本", [["", "不限"], ["4", "雷电 4"], ["5", "雷电 5"]]],
+    usb4: ["USB4", yesNo], usb_pd: ["USB PD 供电", yesNo], video_output: ["视频输出", yesNo],
+    port_bandwidth_gbps: ["接口带宽", [["", "不限"], ["10", "≥ 10 Gbps"], ["20", "≥ 20 Gbps"], ["40", "≥ 40 Gbps"], ["80", "≥ 80 Gbps"]]],
+    memory_expandable: ["内存可扩展", yesNo],
+    storage_slots: ["硬盘插槽", [["", "不限"], ["1", "≥ 1 个"], ["2", "≥ 2 个"], ["3", "≥ 3 个"]]],
+  };
+
+  function commonMatches(item, f) {
+    if ((f.priceMode === "recent" && !selectedOffer(item, "recent")) ||
+        (f.priceMode === "missing" && offersFor(item).length)) return false;
+    if ((f.proof === "verified" && item.multi_verified !== true) || (f.proof === "official" && !official(item)) ||
+        (f.proof === "conflict" && !disputed(item))) return false;
+    if (f.thunderbolt_version && String(item.thunderbolt_version) !== f.thunderbolt_version) return false;
+    for (const key of ["usb4", "usb_pd", "video_output", "memory_expandable"]) {
+      const value = item[key] === true ? "yes" : item[key] === false ? "no" : "unknown";
+      if (f[key] && f[key] !== value) return false;
+    }
+    return ["hdr_brightness", "port_bandwidth_gbps", "storage_slots"].every(key =>
+      !f[key] || inRange(item[key], Number(f[key]), null));
+  }
+
   function sourceBadges(item) {
     const sources = item.atomic_source_names || [];
-    return `<div class="source-badges ${sources.length > 1 ? "multi" : ""}">${
+    return `<div class="source-badges ${multiLinked(item) ? "multi" : ""}">${
       sources.map(source => {
         const note = item.keyboard_unverified_sources?.includes(source) ? "(未验证键盘)" : "";
         return `<span class="source-badge">${escapeHtml(source)}${note}</span>`;
@@ -161,7 +216,51 @@
         : `<span>${label} · 暂无可确认的商品链接</span>`;
       return `<li>${content}${caption ? `<small>${caption}</small>` : ""}</li>`;
     }).join("");
-    return `<div class="source-list"><strong>数据来源</strong><ul>${links || "<li>暂无可确认的商品链接</li>"}</ul></div>`;
+    return `<div class="source-list"><strong>数据来源</strong><ul>${links || "<li>暂无可确认的商品链接</li>"}</ul></div>` +
+      offerDetails(item) + fieldDetails(item);
+  }
+
+  function offerDetails(item) {
+    const rows = offersFor(item).filter(row => state.filters.priceMode !== "recent" || recent(row));
+    if (!rows.length) return "";
+    return `<section class="offer-details" aria-label="分来源报价">${rows.map(row => {
+      const kind = Object.hasOwn(priceKinds, row.kind) ? priceKinds[row.kind] : "报价";
+      const label = !recent(row) && row.kind !== "historical" ? kind + " · 历史" : kind;
+      const source = evidenceLink(row.url, row.source || "查看来源");
+      return `<div><span>${label}</span><strong>${money(row.price)}</strong><small>${source} · ${escapeHtml(row.checked_at ? observationDate(row.checked_at) : "核价日期未知")}</small></div>`;
+    }).join("")}</section>`;
+  }
+
+  function factText(value) {
+    if (value === true || value === false) return value ? "是" : "否";
+    if (Array.isArray(value)) return value.map(factText).join(" · ");
+    return String(value ?? "").trim() || "未确认";
+  }
+
+  function fieldDetails(item) {
+    const observations = item.field_evidence || {};
+    const conflicts = { ...item.conflicts };
+    if (gpuConflict(item) && !conflicts.gpu && !conflicts.dedicated_gpu) conflicts.gpu = "显卡信息不一致";
+    const fields = new Set([...Object.keys(conflicts), ...Object.keys(observations)]);
+    for (const key of ["numeric_keypad", "keyboard_backlight", "cpu", "gpu"]) {
+      if (item.evidence?.[key] || item.evidence?.[key + "_fact"]) fields.add(key);
+    }
+    if (!fields.size) return "";
+    const rows = [...fields].map(key => {
+      const notes = (observations[key] || []).map(o => {
+        const date = o.checked_at ? " · " + observationDate(o.checked_at) : "";
+        return `<li>${evidenceLink(o.url, (o.source || "来源") + date)}　${escapeHtml(factText(o.raw || o.value))}</li>`;
+      });
+      if (!notes.length && item.evidence?.[key]) notes.push(`<li>原文　${escapeHtml(factText(item.evidence[key]))}</li>`);
+      const fact = item.evidence?.[key + "_fact"];
+      if (fact && !observations[key]?.some(o => o.source === "品牌官网")) {
+        notes.push(`<li>${evidenceLink(item.evidence[key + "_fact_url"], "官网")}　${escapeHtml(fact)}</li>`);
+      }
+      const warning = conflicts[key] ? `<span class="conflict">待核 · ${escapeHtml(conflicts[key])}</span> ` : "";
+      const value = item[key] == null ? "未确认" : "采用 " + escapeHtml(factText(item[key]));
+      return `<div><dt>${escapeHtml(fieldLabel(key))}</dt><dd>${warning}${value}<ul>${notes.join("")}</ul></dd></div>`;
+    });
+    return `<dl class="field-proof">${rows.join("")}</dl>`;
   }
 
   function skuButton(item, view) {
@@ -186,16 +285,20 @@
           : "H 系",
         "performance",
       ],
-      [item.dedicated_gpu ? "独显" : "集显", item.dedicated_gpu ? "dedicated" : ""],
+      gpuConflict(item) ? ["显卡待核", "conflict"] : item.dedicated_gpu_state === "optional" ? ["独显选配", ""] :
+        [item.dedicated_gpu === true ? "独显" : item.dedicated_gpu === false ? "集显" : "显卡未知", item.dedicated_gpu ? "dedicated" : ""],
       ["数字键盘", ""],
       ["背光", ""],
     ];
+    if (item.multi_verified === true) values.push(["参数互证", "verified"]);
+    if (official(item)) values.push(["官网核验", "verified"]);
+    if (disputed(item) && !gpuConflict(item)) values.push(["参数待核", "conflict"]);
     return `<div class="tag-row">${values.map(([text, kind]) =>
       `<span class="tag ${kind}">${text}</span>`).join("")}</div>`;
   }
 
   function rowTemplate(item) {
-    const multi = Number(item.source_count) >= 2;
+    const multi = multiLinked(item);
     return `<tr data-sku="${state.skuIds.get(item)}" class="${multi ? "multi-source" : ""}">
       <td>${skuButton(item, "table")}
         <span class="subtle">${escapeHtml(item.brand || "品牌待确认")}</span>${tags(item)}</td>
@@ -203,19 +306,28 @@
       <td>${display(item.gpu)}</td>
       <td>${display(item.screen_size, "″")}<span class="subtle">${display(item.screen_type)} · ${display(item.refresh_rate, "Hz")}</span></td>
       <td>${display(item.resolution)}<span class="subtle">${display(item.color_gamut)}</span></td>
-      <td>${display(item.brightness, "nits")}</td>
-      <td>${display(item.memory_gb, "GB")}</td>
-      <td>${display(item.storage_gb, "GB")}<span class="subtle">${display(item.storage_protocol)}</span></td>
+      <td>${display(item.brightness, " nit")}${item.hdr_brightness ? `<span class="subtle">HDR ${display(item.hdr_brightness, " nit")}</span>` : ""}</td>
+      <td>${display(item.memory_gb, "GB")}${typeof item.memory_expandable === "boolean" ? `<span class="subtle">${item.memory_expandable ? "可扩展" : "不可扩展"}</span>` : ""}</td>
+      <td>${display(item.storage_gb, "GB")}<span class="subtle">${display(item.storage_protocol)}${item.storage_slots ? " · " + display(item.storage_slots, " 插槽") : ""}</span></td>
       <td>${display(item.battery_wh, "Wh")}</td>
-      <td><div class="ports">${Array.isArray(item.ports) && item.ports.length ? `<details><summary>${item.ports.length} 组接口</summary>${escapeHtml(item.ports.join(" · "))}</details>` : "—"}</div></td>
+      <td>${portSummary(item)}</td>
       <td><span class="price">${money(quote(item))}</span><span class="subtle">${priceLabel(item)}</span></td>
       <td>${sourceBadges(item)}<span class="subtle">榜单 #${display(item.source_rank)}</span></td>
     </tr>${skuSources(item, "table")}`;
   }
 
-  // SPU 级系列识别：型号剥离括号配置后缀（联想拯救者Y7000 2025(i7.../16GB...) -> 联想拯救者Y7000 2025）
+  function portSummary(item) {
+    const facts = ["thunderbolt_version", "usb4", "usb_pd", "video_output", "port_bandwidth_gbps"]
+      .filter(key => item[key] != null).map(key => common[key][0] + " " + factText(item[key]) + (key === "port_bandwidth_gbps" ? " Gbps" : ""));
+    const ports = Array.isArray(item.ports) ? item.ports : [];
+    if (!ports.length && !facts.length) return "—";
+    return `<details class="ports"><summary>${ports.length ? ports.length + " 组接口" : "接口能力"}</summary>${escapeHtml([...facts, ...ports].join(" · "))}</details>`;
+  }
+
+  // Use the published series identity, with a fallback for old verified releases.
   function spuIdentity(item) {
     const model = String(item.model || item.title || "");
+    if (item.series_key) return { key: item.series_key, name: item.series_name || model, brand: item.brand };
     let base = model.split(/[（(]/)[0].trim();
     // JD 长标题无括号：截断到"品牌+型号"（取前 18 字符内最后一个空格/分隔）
     if (base === model && base.length > 18) {
@@ -259,7 +371,7 @@
   }
 
   function cardTemplate(item) {
-    const multi = Number(item.source_count) >= 2;
+    const multi = multiLinked(item);
     return `<article data-sku="${state.skuIds.get(item)}" class="laptop-card ${multi ? "multi-source" : ""}">
       <div class="card-top"><div>${skuButton(item, "card")}
       <span class="subtle">${escapeHtml(item.brand || "")} · 综合榜 #${display(item.source_rank)}</span></div>
@@ -270,6 +382,8 @@
         <div><span>显卡</span><strong>${display(item.gpu)}</strong></div>
         <div><span>屏幕</span><strong>${display(item.screen_size, "″")} · ${display(item.refresh_rate, "Hz")}</strong></div>
         <div><span>内存 / 存储</span><strong>${display(item.memory_gb, "GB")} / ${display(item.storage_gb, "GB")}</strong></div>
+        <div><span>常规 / HDR 峰值</span><strong>${display(item.brightness, " nit")} / ${display(item.hdr_brightness, " nit")}</strong></div>
+        <div><span>接口</span>${portSummary(item)}</div>
       </div>
       ${skuList(item)}
       <div class="card-footer">${sourceBadges(item)}</div>
@@ -304,7 +418,7 @@
   }
 
   function hardwareChoices(item) {
-    const gpuType = item.dedicated_gpu === true ? "dedicated" :
+    const gpuType = gpuConflict(item) ? "conflict" : item.dedicated_gpu_state === "optional" ? "optional" : item.dedicated_gpu === true ? "dedicated" :
       item.dedicated_gpu === false ? "integrated" : item.gpu_type;
     // Dual-GPU rows can name a secondary iGPU. They still have a dedicated GPU.
     const models = String(item.gpu || "").split("+").map(gpuName).filter(Boolean);
@@ -359,6 +473,10 @@
       </details>`;
     }).join("");
 
+    for (const [key, [label, options]] of Object.entries(common)) {
+      const target = ["priceMode", "proof", "hdr_brightness"].includes(key) ? "#common-fields" : "#expansion-fields";
+      $(target).insertAdjacentHTML("beforeend", selectField(key, label, options));
+    }
     fillSelect("brand", state.items.map(item => item.brand));
     fillSelect("cpuBrand", state.hardware.map(hw => hw.cpuBrand));
     fillSelect("resolution", state.items.map(item => item.resolution));
@@ -422,7 +540,11 @@
     resolution: "分辨率", screen_type: "屏幕类型", color_gamut: "色域",
     weight_kg: "重量 (kg)", battery_wh: "电池容量 (Wh)", ports: "接口",
     numeric_keypad: "数字小键盘", keyboard_backlight: "键盘背光",
-    price: "当前报价 (元)", historical_price: "历史报价 (元)", currency: "货币",
+    price: "来源报价 (元)", historical_price: "历史报价 (元)", currency: "货币",
+    ...Object.fromEntries(Object.entries(common).map(([key, [label]]) => [key, label])),
+    series_key: "系列标识", series_name: "系列名称", offers: "分来源报价", kind: "报价类型",
+    field_evidence: "分来源参数", conflicts: "待核原因", multi_verified: "多源参数互证",
+    gpu_conflict: "显卡冲突", official_verified: "官网核验", value: "参数值", raw: "来源原文",
     price_checked_at: "核价时间", price_url: "报价链接", source: "来源", source_count: "来源数",
     atomic_source_names: "各来源名称", source_url: "商品链接", source_urls: "各来源链接",
     spec_url: "参数链接", source_rank: "榜单排名", source_ranks: "各来源排名",
@@ -584,7 +706,7 @@
     const f = state.filters;
     const query = f.search.trim().toLocaleLowerCase("zh-CN");
     state.filtered = state.items.filter((item, index) => {
-      if (query && ![item.title, item.model, item.cpu, item.gpu, item.brand].join(" ").toLocaleLowerCase("zh-CN").includes(query)) return false;
+      if (query && ![item.title, item.model, item.series_name, item.cpu, item.gpu, item.brand].join(" ").toLocaleLowerCase("zh-CN").includes(query)) return false;
       if (!hardwareMatches(state.hardware[index], f)) return false;
       if (f.brand && item.brand !== f.brand) return false;
       if (f.resolution && item.resolution !== f.resolution) return false;
@@ -597,7 +719,8 @@
         const value = field === "price" ? quote(item) : field === "brightness" ? brightnessValue(item[field]) : item[field];
         if (!inRange(value, f[key + "Min"], f[key + "Max"], key === "brightness")) return false;
       }
-      if (f.multiOnly && !(Number(item.source_count) >= 2)) return false;
+      if (f.multiOnly && !multiLinked(item)) return false;
+      if (!commonMatches(item, f)) return false;
       return state.rules.every(rule => matchesRule(item, rule));
     });
     sortItems();
@@ -689,11 +812,50 @@
     }).join("");
   }
 
+  const columns = [
+    ["title", "model"], ["cpu"], ["gpu"], ["screen_size", "screen_type", "refresh_rate"],
+    ["resolution", "color_gamut"], ["brightness", "hdr_brightness"], ["memory_gb", "memory_expandable"],
+    ["storage_gb", "storage_protocol", "storage_slots"], ["battery_wh"],
+    ["ports", "thunderbolt_version", "usb4", "usb_pd", "video_output", "port_bandwidth_gbps"],
+    ["price", "historical_price", "offers"], ["source_rank", "atomic_source_names"],
+  ];
+
+  function emptyColumns(rows, rules) {
+    if (!rows.length) return [];
+    return columns.flatMap((keys, index) => {
+      if (!index || keys.some(key => state.filters[key] || rules.some(rule => rule.field.split(".")[0] === key))) return [];
+      if (keys.includes("offers") && state.filters.priceMode === "missing") return [];
+      const present = rows.some(item => keys.includes("offers") ? Boolean(quote(item)) :
+        keys.some(key => attributeValues(item[key], []).length));
+      return present ? [] : [index];
+    });
+  }
+
+  function syncColumns() {
+    const table = state.view === "table";
+    const empty = table ? emptyColumns(state.filtered, state.rules) : [];
+    $("#empty-columns").hidden = !empty.length;
+    $("#empty-count").textContent = "（" + empty.length + "）";
+    const hidden = $("#show-empty").checked ? [] : empty;
+    document.querySelectorAll("thead th").forEach((th, index) => { th.hidden = hidden.includes(index); });
+    if (hidden.length) {
+      for (const row of document.querySelectorAll("#laptop-rows tr[data-sku]")) {
+        for (const index of hidden) row.cells[index].hidden = true;
+      }
+      for (const cell of document.querySelectorAll("#laptop-rows .sku-sources td")) cell.colSpan = columns.length - hidden.length;
+    }
+  }
+
   function renderResults() {
     $("#visible-count").textContent = state.filtered.length;
     $("#laptop-rows").innerHTML = state.filtered.map(rowTemplate).join("");
     // 卡片视图 = SPU 级：按系列分组折叠，组内展开各 SKU 卡片
     const groups = groupRowsBySpu(state.filtered);
+    $("#series-count").textContent = groups.length;
+    const prices = state.filtered.map(item => selectedOffer(item)).filter(Boolean);
+    const fresh = prices.filter(row => recent(row)).length;
+    $("#quote-coverage").textContent = `近 30 天 ${fresh} · 历史报价 ${prices.length - fresh} · 暂无报价 ${state.filtered.length - prices.length}`;
+    syncColumns();
     $("#card-view").innerHTML = groups.map((g, gi) => {
       const expanded = state.expandedSeries.has(g.key);
       const detailId = "spu-models-" + gi;
@@ -727,7 +889,10 @@
       if (f[key]) chips.push([key, $(`[data-filter="${key}"]`).selectedOptions[0].textContent]);
     }
     if (f.search.trim()) chips.push(["search", f.search.trim()]);
-    if (f.multiOnly) chips.push(["multiOnly", "仅多源"]);
+    if (f.multiOnly) chips.push(["multiOnly", "仅多源链接"]);
+    for (const [key, [name]] of Object.entries(common)) {
+      if (f[key]) chips.push([key, name + " · " + filterInput(key).selectedOptions[0].textContent]);
+    }
     if (f.portText?.trim()) chips.push(["portText", (f.portMode === "exclude" ? "接口不含 " : "接口含 ") + f.portText.trim()]);
     for (const button of document.querySelectorAll("[data-column]")) {
       const group = $(`[data-group="${button.dataset.column}"]`);
@@ -791,14 +956,21 @@
     };
   }
 
-  function resetFilters(defaults) {
+  function coreKey(key) {
+    return ["brand", "cpuBrand", "cpuFamily", "cpuModel", "gpuType", "gpuModel", "multiOnly"].includes(key) ||
+      /^(screen|memory|storage|brightness|price)(Min|Max)$/.test(key);
+  }
+
+  function resetFilters(defaults, commonOnly = false) {
     $("#search").value = "";
     $("#attribute-filters").replaceChildren();
     state.rules = [];
     const values = defaults ? defaultFilters(state.config) : {};
     document.querySelectorAll("[data-filter]").forEach((input) => {
-      const value = values[input.dataset.filter];
-      if (input.type === "checkbox") input.checked = false;
+      const key = input.dataset.filter;
+      if (commonOnly && coreKey(key)) return;
+      const value = defaults && !coreKey(key) ? state.config?.defaults?.common?.[key] : values[key];
+      if (input.type === "checkbox") input.checked = value === true;
       else if (input.tagName === "SELECT" && !value) input.selectedIndex = 0;
       else input.value = value ?? "";
     });
@@ -943,8 +1115,20 @@
   }
 
   function bindControls() {
+    for (const toggle of document.querySelectorAll(".core-heading h2 button")) {
+      const fields = document.getElementById(toggle.getAttribute("aria-controls"));
+      const expand = open => {
+        toggle.setAttribute("aria-expanded", String(open));
+        fields.hidden = !open;
+      };
+      expand(!window.matchMedia("(max-width: 780px)").matches);
+      toggle.addEventListener("click", () => expand(fields.hidden));
+    }
     $("#search").addEventListener("input", onFilterChange);
     $("#clear-filters").addEventListener("click", () => resetFilters(false));
+    $("#clear-common").addEventListener("click", () => resetFilters(false, true));
+    $("#reset-common").addEventListener("click", () => resetFilters(true, true));
+    $("#show-empty").addEventListener("change", renderResults);
     bindColumnFilters();
     bindCoreFilters();
     bindAttributes();
@@ -1026,7 +1210,9 @@
       state.hardware = state.items.map(hardwareChoices);
       renderFilterGroups();
       $("#total-count").textContent = state.items.length;
-      $("#multi-count").textContent = state.items.filter((item) => Number(item.source_count) >= 2).length;
+      $("#multi-count").textContent = state.items.filter(multiLinked).length;
+      $("#verified-count").textContent = state.items.filter(item => item.multi_verified === true).length;
+      $("#official-count").textContent = state.items.filter(official).length;
       $("#source-count").textContent = Array.isArray(payload.sources) ? payload.sources.length : 0;
       $("#freshness").innerHTML = [
         ["数据爬取时间", payload.crawledAt],

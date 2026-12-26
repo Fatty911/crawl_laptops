@@ -31,7 +31,9 @@
         </div>
         <div class="hero-stats" aria-label="数据概览">
           <div><strong id="total-count">—</strong><span>已发布配置</span></div>
-          <div><strong id="multi-count">—</strong><span>多源交叉验证</span></div>
+          <div><strong id="multi-count">—</strong><span>多源链接</span></div>
+          <div><strong id="verified-count">—</strong><span>参数互证</span></div>
+          <div><strong id="official-count">—</strong><span>官网核验</span></div>
           <div><strong id="source-count">—</strong><span>数据来源</span></div>
         </div>
       </section>
@@ -56,12 +58,11 @@
         <div class="results">
           <section class="core-filters" aria-labelledby="core-title">
             <div class="core-heading">
-              <h2 id="core-title">核心筛选条件</h2>
-              <button id="add-filter" type="button" aria-controls="attribute-filters">＋ 添加筛选字段</button>
-              <button id="clear-filters" type="button">清空筛选</button>
-              <button id="reset-filters" type="button">恢复默认</button>
+              <h2 id="core-title"><button type="button" aria-expanded="true" aria-controls="core-fields">核心筛选条件</button></h2>
+              <button id="clear-filters" type="button">清空全部</button>
+              <button id="reset-filters" type="button">恢复全部默认</button>
             </div>
-            <div class="core-fields">
+            <div id="core-fields" class="core-fields">
               <label>品牌<select data-core="brand"></select></label>
               <label>CPU 品牌<select data-core="cpuBrand"></select></label>
               <label>CPU 系列<select data-core="cpuFamily"></select></label>
@@ -71,20 +72,37 @@
               <label>屏幕尺寸<select data-core="screen"></select></label>
               <label>内存<select data-core="memory"></select></label>
               <label>硬盘<select data-core="storage"></select></label>
-              <label>亮度 · 保留未知<select data-core="brightness"></select></label>
+              <label>常规亮度 · 含未知<select data-core="brightness"></select></label>
               <label>预算<select data-core="price"></select></label>
-              <label class="check-row"><input type="checkbox" data-core="multiOnly">仅多源</label>
+              <label class="check-row"><input type="checkbox" data-core="multiOnly">仅多源链接</label>
+            </div>
+          </section>
+          <section class="common-filters" aria-labelledby="common-title">
+            <div class="core-heading">
+              <h2 id="common-title"><button type="button" aria-expanded="true" aria-controls="common-body">常见条件</button></h2>
+              <button id="add-filter" type="button" aria-controls="attribute-filters">＋ 添加筛选字段</button>
+              <div class="common-actions">
+                <button id="clear-common" type="button">清空常见条件</button>
+                <button id="reset-common" type="button">恢复常见默认</button>
+              </div>
+            </div>
+            <div id="common-body">
+              <div id="common-fields" class="core-fields"></div>
+              <details class="expansion">
+                <summary>接口与扩展能力</summary>
+                <div id="expansion-fields" class="core-fields"></div>
+              </details>
             </div>
             <div id="attribute-filters" aria-label="自选属性筛选"></div>
           </section>
           <div class="result-toolbar">
             <div>
-              <h2 aria-live="polite"><strong id="visible-count">0</strong> 款符合条件</h2>
+              <h2 aria-live="polite"><strong id="series-count">0</strong> 个系列 · <strong id="visible-count">0</strong> 个配置</h2>
             </div>
             <div class="quick-filters">
               <input id="search" type="search" aria-label="搜索型号或处理器" placeholder="搜索型号、品牌或处理器">
               <button id="filter-toggle" type="button" aria-controls="filter-panel" aria-expanded="false">全部筛选 <span id="active-filter-count">0</span></button>
-              <span class="sku-hint">点击具体配置查看来源</span>
+              <span class="sku-hint">点配置查看证据与报价</span>
             </div>
             <div class="toolbar-actions">
               <div class="sort-builder">
@@ -102,6 +120,10 @@
           </div>
 
           <div id="active-filters" aria-label="已选条件"></div>
+          <div class="result-context">
+            <span id="quote-coverage" aria-live="polite"></span>
+            <label class="check-row" id="empty-columns"><input type="checkbox" id="show-empty">显示空列 <span id="empty-count"></span></label>
+          </div>
           <div id="status" class="status" role="status">正在加载最新发布数据…</div>
           <div id="table-view" class="table-shell" hidden>
             <table>
@@ -112,7 +134,7 @@
                   <th scope="col" data-fields="gpu_type gpu"><button type="button" aria-controls="filter-panel" aria-expanded="false">显卡</button></th>
                   <th scope="col" data-fields="screen_size refresh_rate"><button type="button" aria-controls="filter-panel" aria-expanded="false">屏幕</button></th>
                   <th scope="col" data-fields="resolution"><button type="button" aria-controls="filter-panel" aria-expanded="false">分辨率</button></th>
-                  <th scope="col" data-fields="brightness"><button type="button" aria-controls="filter-panel" aria-expanded="false">亮度</button></th>
+                  <th scope="col" data-fields="brightness"><button type="button" aria-controls="filter-panel" aria-expanded="false">常规亮度</button></th>
                   <th scope="col" data-fields="memory_gb"><button type="button" aria-controls="filter-panel" aria-expanded="false">内存</button></th>
                   <th scope="col" data-fields="storage_gb storage_protocol"><button type="button" aria-controls="filter-panel" aria-expanded="false">硬盘</button></th>
                   <th scope="col" data-fields="battery_wh"><button type="button" aria-controls="filter-panel" aria-expanded="false">电池</button></th>
@@ -135,7 +157,7 @@
     </main>
 
     <footer>
-      <p>聚合 ZOL 热度榜、京东销量榜与 PConline 热门榜。时间均为北京时间。历史报价取自 2026 年 8 月 ZOL 榜单，参与价格筛选和排序。价格和库存以来源页面为准。</p>
+      <p>聚合 ZOL 热度榜、京东销量榜与 PConline 热门榜。时间均为北京时间。近期指近 30 天内核验的报价。默认包含历史价，预算与排序以当前显示的报价为准。价格和库存以来源页面为准。</p>
       <p><a href="https://github.com/Fatty911/crawl_laptops">查看数据管线</a></p>
     </footer>
     <script src="app.js" defer></script>
