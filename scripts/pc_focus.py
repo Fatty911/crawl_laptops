@@ -65,6 +65,26 @@ def missing_index(targets):
     return focus
 
 
+def _years(title):
+    family = re.split(r"[（(]", title or "", maxsplit=1)[0]
+    return set(re.findall(r"(?<!\d)20[12]\d(?!\d)", family))
+
+
+_CHIP = re.compile(
+    r"(?<![A-Za-z0-9])(?P<family>i|r|ryzen|锐龙|u|ultra\s*x?|core|酷睿)\s*(?P<tier>[3579])"
+    r"[\s-]*(?P<model>\d{3,5}\s*(?:hx3d|hx|hs|hk|h|ul|up|u|y|p|v|g[147]|x3d|xt|ks|kf|k|f|g|x))"
+    r"(?![A-Za-z0-9])", re.I)
+
+
+def _chip(text):
+    match = _CHIP.search(text or "")
+    if match is None:
+        return None
+    family = match["family"].replace(" ", "").lower()
+    family = {"锐龙": "r", "ryzen": "r", "u": "ultra", "酷睿": "core"}.get(family, family)
+    return (family, match["tier"], re.sub(r"\s+", "", match["model"]).lower())
+
+
 def hint_priority(card, focus):
     matches = focus.get(family_hint(card), ())
     if not matches:
@@ -72,12 +92,25 @@ def hint_priority(card, focus):
     title = card["title"]
     spec = title_fields(title)
     cpu = canonical_cpu_identity(spec)
+    chip = _chip(title)
+    years = _years(title)
     gpu = gpu_model(title)
     sizes = re.findall(r"(?<![\d.])(\d+)\s*(GB|TB)(?![a-z])", title, re.I)
     levels = []
     for level, item in matches:
-        if re.search(r"\d{3,5}h[xsk]?$", cpu) and cpu != canonical_cpu_identity(item):
+        target_years = _years(item.get("title"))
+        if years and target_years and not years.intersection(target_years):
             continue
+        if (re.search(r"骁龙|snapdragon", title, re.I)
+                and not re.search(r"骁龙|snapdragon", item.get("cpu") or "", re.I)):
+            continue
+        other = _chip(item.get("cpu")) or _chip(item.get("title"))
+        if chip and other:
+            if chip != other:
+                continue
+        elif re.fullmatch(r"(?:intel-(?:i|ultra)|amd-r)[3579]-\d{3,5}[a-z0-9]+", cpu):
+            if cpu != canonical_cpu_identity(item):
+                continue
         if gpu and (item.get("dedicated_gpu") is False or gpu_model(item.get("gpu")) not in (None, gpu)):
             continue
         if len(sizes) == 2 and any(spec[k] and item.get(k) and spec[k] != item[k]
@@ -90,10 +123,19 @@ def hint_priority(card, focus):
     return min(levels, default=None)
 
 
-def followup_pages(original, old, focus, slot):
+def _rotate(pages, slot, width):
+    if not pages:
+        return []
+    start = (slot * width) % len(pages)
+    return pages[start:] + pages[:start]
+
+
+def followup_pages(original, old, focus, slot, *, refresh=(), linked=()):
     """Keep the regular rotation. Revisit useful pages and explore deeper ranks."""
     scores = {}
     for card in old:
+        if card.get("source_url") in linked:
+            continue
         warning = card.get("crawl_warning")
         if warning not in {"detail_failed:ProxyError", "detail_failed:ConnectTimeout",
                            "detail_failed:ReadTimeout", "ranking_only"}:
@@ -103,15 +145,18 @@ def followup_pages(original, old, focus, slot):
             page = (card["source_rank"] - 1) // PAGE_SIZE + 1
             score = (priority, warning == "ranking_only", page)
             scores[page] = min(scores.get(page, score), score)
-    pages = list(original)
-    if not focus:
-        return pages
-    pending = [page for page in sorted(scores, key=scores.get) if page not in pages]
-    # Spread up to eight revisits across cycles without losing priority for the default results.
-    fixed = [page for page in pending if scores[page][0] <= 1][:4]
-    other = [page for page in pending if page not in fixed]
-    offset = (slot * 5) % max(len(other), 1)
-    pages.extend((fixed + other[offset:] + other[:offset])[:8])
-    # The former 7 x 12 rotation never went past page 85.
-    extra = [86 + (slot * 4 + i) % 84 for i in range(4)]
-    return list(dict.fromkeys([*pages, *extra]))
+    # The 13 normal pages always precede optional requests, including
+    # when little time is left. Neither refresh nor deep pages displace them.
+    pages = list(dict.fromkeys(original))
+    deep = [86 + (slot * 4 + i) % 84 for i in range(4)] if focus else []
+    reserved = set(pages + deep)
+    missing = [p for p in sorted(scores, key=scores.get) if p not in reserved]
+    urgent = [p for p in missing if scores[p][0] <= 1]
+    remaining = [p for p in missing if scores[p][0] > 1]
+    revisit = _rotate(urgent, slot, 2)[:2] + _rotate(remaining, slot, 3) + _rotate(urgent, slot, 2)[2:]
+    stale = list(dict.fromkeys(p for _, p in sorted(refresh) if p not in reserved))
+    stale = _rotate(stale, slot, 3)
+    # Reserve up to five for discovery, three for refreshing existing
+    # matches, then reuse unused capacity. An overlapping page costs one slot.
+    optional = list(dict.fromkeys(revisit[:5] + stale[:3] + revisit[5:] + stale[3:]))
+    return pages + optional[:8] + deep

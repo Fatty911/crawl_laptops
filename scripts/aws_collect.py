@@ -385,7 +385,10 @@ def choose_ranked(source, cards, peers, *, gap=False):
     """Rank only current, real cards. A scheduling match never grants a link or evidence."""
     ranked = sorted(cards.values(), key=lambda r: r["source_rank"])
     index, families, refresh = {}, {}, {}
-    pc_missing = pc_focus.missing_index(target_priorities(peers)) if gap and source == "PConline" else {}
+    pc_gap = gap and source == "PConline"
+    pc_missing = pc_focus.missing_index(target_priorities(peers)) if pc_gap else {}
+    known = {r.get("source_urls", {}).get(source) for r in peers.get("published", ())} - {None}
+    seen = {r.get("source_url") for r in peers.get("pc_history", ())} if pc_gap else set()
 
     def family(r):
         return normalize_brand(r.get("brand"), r.get("title", "")), canonical_model_family(r)
@@ -411,6 +414,14 @@ def choose_ranked(source, cards, peers, *, gap=False):
     def priority(row):
         if row.get("source_url") in refresh:
             return (refresh[row["source_url"]], row["source_rank"], row["source_rank"])
+        if pc_gap:
+            # Do not route rejected hints back through a more permissive
+            # family-only fallback. Existing URLs can only be refreshes.
+            url = row.get("source_url")
+            hint = None if url in known else pc_focus.hint_priority(row, pc_missing)
+            if hint is not None:
+                return (hint, row["source_rank"], row["source_rank"])
+            return (7, int(url in known or url in seen), row["source_rank"])
         probe = {**row, **hints[source](row["title"])}
         cpu = canonical_cpu_identity(probe)
         if re.search(r"\d{3,5}h[xsk]?$", cpu):
@@ -418,10 +429,6 @@ def choose_ranked(source, cards, peers, *, gap=False):
                        for level, item in index.get(build_identity_key(probe), []) if compatible_sku(probe, item)]
             if targets:
                 return (*min(targets), row["source_rank"])
-        if pc_missing:
-            hint = pc_focus.hint_priority(row, pc_missing)
-            if hint is not None:
-                return (min(5, hint + 1), row["source_rank"], row["source_rank"])
         # A title without the CPU can still warrant a detail request. Never
         # attach the URL on this clue alone.
         related = gap and any(compatible_sku(probe, item) for item in families.get(family(probe), []))
@@ -456,6 +463,12 @@ def gap_pages(source, day, peers=None):
                 rank = row.get("source_rank")
             if refresh and type(rank) is int and rank > page_size:
                 wanted.append((order, 1 + (rank - 1) // page_size))
+    if source == "PConline" and peers:
+        normal = [1, *range(start, start + width)]
+        needed = pc_focus.missing_index(target_priorities(peers))
+        linked = {r.get("source_urls", {}).get(source) for r in peers.get("published", ())} - {None}
+        return pc_focus.followup_pages(normal, peers.get("pc_history", ()), needed, slot,
+                                       refresh=wanted, linked=linked)
     # Rotate the priority pages as well, so a permanently missing quote on a
     # popular model cannot keep lower-ranked matching configurations out.
     limit = width // 2
@@ -463,11 +476,7 @@ def gap_pages(source, day, peers=None):
     offset = slot * limit % max(1, len(high))
     ordered = high[offset:] + high[:offset] + [page for _, page in sorted(wanted)]
     focus = list(dict.fromkeys(ordered))[:limit]
-    normal = list(dict.fromkeys([1, *focus, *range(start, start + width)]))[:width + 1]
-    if source != "PConline" or not peers:
-        return normal
-    needed = pc_focus.missing_index(target_priorities(peers))
-    return pc_focus.followup_pages(normal, peers.get("pc_history", ()), needed, slot)
+    return list(dict.fromkeys([1, *focus, *range(start, start + width)]))[:width + 1]
 
 
 def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
@@ -480,6 +489,7 @@ def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
         scan = gap_pages(source, gap_day, peers) if gap_day else range(1, pages + 1)
         if source == "PConline" and gap_day:
             _pc_gap_transport(session)
+        observed_pages = []
         for number, page in enumerate(scan):
             # Leave time for real detail pages. Extra discovery is optional.
             if gap_day and source == "PConline" and number >= pages + 1 and deadline - time.monotonic() < 900:
@@ -504,6 +514,7 @@ def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
                 if gap_day and page > 1:
                     continue
                 break
+            observed_pages.append(page)
             for row in rows:
                 if source == "JD" and NON_NOTEBOOK.search(row["title"]):
                     continue
@@ -511,6 +522,9 @@ def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
                     cards.setdefault(row["source_product_id"], row)
             if time.monotonic() >= deadline:
                 break
+        if gap_day and source == "PConline":
+            print("PConline gap pages", json.dumps({"planned": scan, "nonempty": observed_pages,
+                                                    "distinct_cards": len(cards)}), flush=True)
         selected = choose_ranked(source, cards, peers or {}, gap=bool(gap_day))
         print(source, "ranked", len(cards), "selected", len(selected), flush=True)
         if not gap_day:
