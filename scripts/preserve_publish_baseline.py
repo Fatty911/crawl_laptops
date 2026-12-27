@@ -10,11 +10,40 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts.merge_data import (build_identity_key, build_payload, compatible_sku,
+    from scripts.catalog_quality import KEYBOARD, time_key
+    from scripts.merge_data import (build_identity_key, build_payload, compatible_sku, configuration_signature,
                                     meets_publish_requirements, merge_records, revalidate_payload)
 except ModuleNotFoundError:
-    from merge_data import (build_identity_key, build_payload, compatible_sku,
+    from catalog_quality import KEYBOARD, time_key
+    from merge_data import (build_identity_key, build_payload, compatible_sku, configuration_signature,
                             meets_publish_requirements, merge_records, revalidate_payload)
+
+
+def _retain_pc_proof(previous, item):
+    """Keep independent evidence on an unchanged ZOL refresh without replaying admission."""
+    link = previous["source_urls"].get("PConline")
+    listing = previous.get("listing_evidence", {}).get("PConline", {})
+    if (not link or "PConline" in item["source_urls"] or not item.get("source_url")
+            or previous.get("source_url") != item["source_urls"].get("ZOL")
+            or item["source_url"] != previous["source_url"] or previous.get("title") != item.get("title")
+            or configuration_signature(previous) != configuration_signature(item)
+            or not listing.get("title") or listing.get("source_url", listing.get("url")) != link
+            or not link.startswith("https://product.pconline.com.cn/notebook/") or not link.endswith(".html")):
+        return
+    item.setdefault("listing_evidence", {})["PConline"] = deepcopy(listing)
+    if "PConline" in previous.get("keyboard_unverified_sources", []):
+        item["keyboard_unverified_sources"] = sorted(set(item.get("keyboard_unverified_sources", [])) | {"PConline"})
+    for key, facts in previous.get("field_evidence", {}).items():
+        if key in KEYBOARD:
+            continue
+        for fact in facts:
+            if (fact.get("source") == "PConline" and fact.get("url") == link
+                    and time_key(fact.get("checked_at"))):
+                item.setdefault("field_evidence", {}).setdefault(key, []).append(deepcopy(fact))
+    for offer in previous.get("offers", []):
+        if (offer.get("source") == "PConline" and offer.get("url") in (link, link[:-5] + "_detail.html")
+                and time_key(offer.get("checked_at")) > time_key(listing.get("rebuilt_at"))):
+            item.setdefault("offers", []).append(deepcopy(offer))
 
 
 def preserve(candidate: dict[str, Any], baseline: dict[str, Any] | None) -> dict[str, Any]:
@@ -46,6 +75,7 @@ def preserve(candidate: dict[str, Any], baseline: dict[str, Any] | None) -> dict
         if len(owners[i]) != 1:
             continue
         previous, item = eligible["items"][i], candidate_items[j]
+        _retain_pc_proof(previous, item)
         for peer, link in previous["source_urls"].items():
             if link and peer in previous["atomic_source_names"]:
                 item["source_urls"].setdefault(peer, link)

@@ -1,0 +1,158 @@
+[
+  {
+    "url": "https://product.pconline.com.cn/notebook/acer/2203019.html",
+    "title": "宏碁暗影骑士·龙(R7-7840H/16GB/512GB/RTX4060)",
+    "checked_at": "2026-12-27T05:12:00.329062+00:00",
+    "detail_sha256": "2f7d57819a1efe85240768ee456a45876a7602a0cbcf0b55a8098a5944e79664",
+    "price": 6999.0,
+    "specs": {
+      "型号别称": "暗影骑士·龙(R7-7840H/16GB/512GB/RTX4060)",
+      "处理器": "AMD锐龙7 7840H",
+      "显卡类型": "独立显卡",
+      "显卡芯片": "NVIDIA GeForce RTX 4060",
+      "屏幕尺寸": "16英寸",
+      "屏幕分辨率": "1920×1200",
+      "屏幕刷新率": "165Hz",
+      "内存容量": "16GB",
+      "硬盘容量": "512GB SSD",
+      "上市时间": "2024年 ,4月"
+    }
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/asus/2632379.html",
+    "title": "华硕天选6 Pro 锐龙版(R9-9955HX/16GB/1TB/RTX5070/2.5K/165Hz)",
+    "checked_at": "2026-12-27T05:12:55.448706+00:00",
+    "detail_sha256": "4c10e622f91ce3a7a85fc448ae686c5d9ce4b881b0cc265b910c04f794660cd4",
+    "price": 10499.0,
+    "specs": {
+      "型号别称": "天选6 Pro 锐龙版(R9-9955HX/16GB/1TB/RTX5070/2.5K/165Hz)",
+      "处理器": "AMD Ryzen 9 9955HX",
+      "显卡类型": "独立显卡",
+      "显卡芯片": "NVIDIA GeForce RTX 5070",
+      "屏幕尺寸": "16英寸",
+      "屏幕分辨率": "2560×1600",
+      "屏幕刷新率": "165Hz",
+      "内存容量": "16GB",
+      "硬盘容量": "1TB SSD",
+      "上市时间": "2025年 ,4月"
+    }
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/asus/2891771.html",
+    "title": "华硕天选7 Pro Max(R9-9955HX/32GB/1TB/RTX5070Ti/2.5K/300Hz)",
+    "checked_at": "2026-12-27T05:10:43.063693+00:00",
+    "detail_sha256": "0628dfed07e5c64800a25544353d0e9b032435f17ebfaca71ef9593ef164997a",
+    "price": 17499.0,
+    "specs": {
+      "型号别称": "天选7 Pro Max(R9-9955HX/32GB/1TB/RTX5070Ti/2.5K/300Hz)",
+      "处理器": "AMD Ryzen 9 9955HX",
+      "显卡类型": "独立显卡",
+      "显卡芯片": "NVIDIA GeForce RTX 5070Ti",
+      "屏幕尺寸": "18英寸",
+      "屏幕分辨率": "2560×1600",
+      "屏幕刷新率": "300Hz",
+      "内存容量": "32GB",
+      "硬盘容量": "1TB SSD",
+      "上市时间": "2026年 ,5月"
+    }
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/asus/2916411.html",
+    "title": "华硕天选7 Pro 酷睿版(酷睿Ultra7 251HX/16GB/1TB/RTX5070/2.5K/300Hz)",
+    "checked_at": "2026-12-27T05:12:11.316973+00:00",
+    "detail_sha256": "0f4099012127f82de7ea719c491669c1fbdd0b93cae0ec4ba66992a5ee531328",
+    "price": 11999.0,
+    "specs": {
+      "型号别称": "天选7 Pro 酷睿版(酷睿Ultra7 251HX/16GB/1TB/RTX5070/2.5K/300Hz)",
+      "处理器": "Intel Core Ultra 7 251HX",
+      "显卡类型": "独立显卡",
+      "显卡芯片": "NVIDIA GeForce RTX 5070",
+      "屏幕尺寸": "16英寸",
+      "屏幕分辨率": "2560×1600",
+      "屏幕刷新率": "300Hz",
+      "内存容量": "16GB",
+      "硬盘容量": "1TB SSD",
+      "上市时间": "2026年"
+    },
+    "disputed_pair": {
+      "title": "华硕天选7 Pro 酷睿版(酷睿Ultra 7 251HX 16GB/512GB/RTX5060/日蚀灰)",
+      "source_url": "https://detail.zol.com.cn/notebook/index2167081.shtml",
+      "gpu": "NVIDIA GeForce RTX5060",
+      "storage_gb": 512
+    }
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/hasee/2943211.html",
+    "title": "神舟战神T8 Pro(酷睿i7-14700HX/16GB/1TB/RTX5060/2.5/180HZ)",
+    "checked_at": "2026-12-27T05:15:57.308805+00:00",
+    "detail_sha256": "769b4d2a938c6238e3f33e6e2cfb7465c2ce8cb63004a81695f859d7c565c1af",
+    "price": 8999.0,
+    "specs": {
+      "型号别称": "战神T8 Pro(酷睿i7-14700HX/16GB/1TB/RTX5060/2.5/180HZ)",
+      "处理器": "Intel Core i7-14700HX 2.1GHz",
+      "显卡类型": "独立显卡",
+      "显卡芯片": "NVIDIA GeForce RTX 5060",
+      "屏幕尺寸": "16英寸",
+      "屏幕分辨率": "2560×1600",
+      "屏幕刷新率": "180Hz",
+      "内存容量": "16GB",
+      "硬盘容量": "1TB SSD"
+    }
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/hp/2207859.html",
+    "title": "惠普星Book Pro 16 2024(酷睿Ultra7 155H/32GB/1TB/RTX4050/2.5K/120Hz)",
+    "checked_at": "2026-12-27T05:10:54.128775+00:00",
+    "detail_sha256": "503d0c28e37e814648161ec67ef4c5ed20bd0d2203c4f517aab22da0ab1015f2",
+    "price": 8999.0,
+    "specs": {
+      "型号别称": "星Book Pro 16 2024(酷睿Ultra7 155H/32GB/1TB/RTX4050/2.5K/120Hz)",
+      "处理器": "Intel Core Ultra 7 155H",
+      "显卡类型": "独立显卡",
+      "显卡芯片": "NVIDIA GeForce RTX 4050",
+      "屏幕尺寸": "16英寸",
+      "屏幕分辨率": "2560×1600",
+      "屏幕刷新率": "120Hz",
+      "内存容量": "32GB",
+      "硬盘容量": "1TB SSD",
+      "上市时间": "2024年"
+    }
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/thunderobot/2191119.html",
+    "title": "雷神T-Book 16D(酷睿i7-13620H/32GB/1TB)",
+    "checked_at": "2026-12-27T05:14:37.385448+00:00",
+    "detail_sha256": "77f5bd535f2862146203b09f3407c97be9ff13f199c36a675f78ac53324f7a94",
+    "price": 5699.0,
+    "specs": {
+      "型号别称": "T-Book 16D(酷睿i7-13620H/32GB/1TB)",
+      "处理器": "Intel Core i7-13620H(2.4GHz/L3 24M)",
+      "显卡类型": "核芯显卡",
+      "屏幕尺寸": "16英寸",
+      "屏幕分辨率": "2560×1600",
+      "屏幕刷新率": "120Hz",
+      "内存容量": "32GB,\\",
+      "硬盘容量": "1TB SSD",
+      "上市时间": "2024年"
+    }
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/thunderobot/2664439.html",
+    "title": "雷神ZERO 18(酷睿i9-14900HX/32GB/1TB/RTX5070/2.5K/240Hz)",
+    "checked_at": "2026-12-27T05:13:13.014063+00:00",
+    "detail_sha256": "2f4c4860f689ba6a26e2e1cd880e42d474a5da608870167c153e0adae884d237",
+    "price": 12999.0,
+    "specs": {
+      "型号别称": "ZERO 18(酷睿i9-14900HX/32GB/1TB/RTX5070/2.5K/240Hz)",
+      "处理器": "Intel Core i9-14900HX",
+      "显卡类型": "独立显卡",
+      "显卡芯片": "NVIDIA GeForce RTX 5070",
+      "屏幕尺寸": "18英寸",
+      "屏幕分辨率": "2560×1600",
+      "屏幕刷新率": "240Hz",
+      "内存容量": "32GB",
+      "硬盘容量": "1TB SSD",
+      "上市时间": "2025年 ,6月"
+    }
+  }
+]

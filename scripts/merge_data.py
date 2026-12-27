@@ -16,9 +16,11 @@ from typing import Any, Iterable
 
 if __package__:
     from .crawler_utils import clean_catalog_fields, keyboard_states, normalize_resolution
+    from .pc_reviewed import detach_disproved_link
     from .catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
 else:
     from crawler_utils import clean_catalog_fields, keyboard_states, normalize_resolution
+    from pc_reviewed import detach_disproved_link
     from catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
 
 SOURCE_ALIASES = {
@@ -953,6 +955,7 @@ def revalidate_payload(payload):
     kept, rejected = [], []
     for original in payload["items"]:
         row = recheck_keyboard(deepcopy(original))
+        detach_disproved_link(row)
         allowed, reasons = meets_publish_requirements(row)
         if not allowed:
             rejected.append({"identity_key": original.get("identity_key"),

@@ -7,35 +7,116 @@ from urllib.parse import urlsplit
 from scripts.aws_batch import valid_link
 from scripts.catalog_evidence import exact_variant, gpu_model
 from scripts.catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
-from scripts.crawler_utils import normalize_resolution
-from scripts.merge_data import build_identity_key, canonical_cpu_identity, compatible_sku
+from scripts.crawler_utils import normalize_resolution, parse_capacity_gb
+from scripts.merge_data import build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
 
 
 def native_detail(source, row):
     """Prove that the product and detail URL refer to the same native item."""
     if (row.get("gap_target") is not True or row.get("crawl_warning") or row.get("cache_fallback")
+            or not isinstance(row.get("title"), str) or not row["title"].strip()
             or row.get("source") != source or row.get("atomic_source_names") != [source]
             or not time_key(row.get("fetched_at"))):
         return False
-    url, detail = row["source_url"], row.get("spec_url", "")
-    key = row["source_product_id"]
-    if not re.fullmatch(r"[1-9][0-9]{0,19}", key) or not valid_link(source, url) or not valid_link(source, detail):
+    url, detail = row.get("source_url"), row.get("spec_url")
+    key = row.get("source_product_id")
+    if (not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", key)
+            or not isinstance(url, str) or not isinstance(detail, str)
+            or not valid_link(source, url) or not valid_link(source, detail)):
         return False
     if row.get("price") and (row.get("price_url", url) not in (url, detail)
                               or not time_key(row.get("price_checked_at"))):
         return False
     path, spec = urlsplit(url).path, urlsplit(detail).path
     if source == "PConline":
-        return path.startswith("/notebook/") and path.endswith(f"/{key}.html") and spec == path[:-5] + "_detail.html"
+        raw = row.get("evidence") or {}
+        # The crawler's provisional title_fields output is not an observed
+        # detail, even when a URL was filled in before a failed page parse.
+        if (raw.get("cpu") == row["title"] and raw.get("gpu") in (None, "", row["title"], row.get("gpu"))
+                and not row.get("resolution") and not row.get("refresh_rate")):
+            return False
+        return (bool(re.fullmatch(rf"https://product\.pconline\.com\.cn/notebook/[\w-]+/{key}\.html", url, re.ASCII))
+                and detail == url[:-5] + "_detail.html")
     if source == "ZOL":
         return path == f"/notebook/index{key}.shtml" and spec == f"/{(int(key) + 999) // 1000}/{key}/param.shtml"
     return source == "JD" and spec == path == f"/{key}.html"
+
+
+def _title_agrees(row, *, complete=False):
+    """Use a native title only to check, never to replace, the detail readings."""
+    title = row.get("title") or ""
+    cpu = canonical_cpu_identity({"cpu": row.get("cpu")})
+    model = re.sub(r"(?<![A-Za-z0-9])U([3579])(?=[ -]*\d{3}H)", r"Ultra\1", title, flags=re.I)
+    title_cpu = canonical_cpu_identity({"title": model})
+    raw = (row.get("evidence") or {}).get("cpu")
+    observed_cpu = canonical_cpu_identity({"cpu": raw}) if raw and raw != title else ""
+    if not cpu or (title_cpu and title_cpu != cpu) or (observed_cpu and observed_cpu != cpu):
+        return False
+    capacities = [int(n) * (1024 if unit.lower() == "tb" else 1)
+                  for n, unit in re.findall(r"(?<![\d.])(\d{1,5})\s*(TB|GB)(?![a-z])", title, re.I)]
+    if len(capacities) == 2 and capacities != [row.get("memory_gb"), row.get("storage_gb")]:
+        return False
+    for key, pattern in (("refresh_rate", r"(\d{1,4})\s*Hz"),
+                         ("screen_size", r"(\d{1,2}(?:\.\d+)?)\s*(?:英?寸|吋)")):
+        if row.get(key) and any(float(n) != row[key] for n in re.findall(pattern, title, re.I)):
+            return False
+    for pixels in re.findall(r"\d{3,5}\s*[xX×*]\s*\d{3,5}", title):
+        if row.get("resolution") and normalize_resolution(pixels) != normalize_resolution(row["resolution"]):
+            return False
+    if not complete:
+        return True
+    family = canonical_model_family({"title": title, "source": "PConline", "brand": row.get("brand")})
+    return (bool(family) and family == canonical_model_family(row)
+            and cpu == title_cpu and len(capacities) == 2
+            and (not row.get("dedicated_gpu") or gpu_model(title) == gpu_model(row.get("gpu"))))
+
+
+def _qualified_identity(row):
+    """A missing year is only recoverable from the same model's dated detail table."""
+    year = str(row.get("evidence", {}).get("pc_year") or "")
+    match = re.fullmatch(r"(20[12]\d)年(?:\s*[,，]?\s*\d{1,2}月)?", year)
+    title = row["title"]
+    if not match or re.search(r"20[12]\d", re.split(r"[(（]", title, maxsplit=1)[0]):
+        return None
+    details = row["evidence"]
+    alias = details.get("pc_model")
+    if (not isinstance(alias, str) or not alias or not title.endswith(alias)
+            or details.get("cpu") == title or details.get("gpu") == title
+            or not all(details.get(k) for k in ("cpu", "memory_gb", "storage_gb", "gpu"))
+            or not _title_agrees(row, complete=True)
+            or any(parse_capacity_gb(details[k]) != row[k] for k in ("memory_gb", "storage_gb"))):
+        return None
+    # Retain every family token. Do not discard an edition, screen size or existing year.
+    base = re.split(r"[（(]", title, maxsplit=1)[0].strip()
+    return dict(row, model_identity=base + " " + match[1])
+
+
+def _matching_items(row, by_identity):
+    family = by_identity.get(build_identity_key(row), [])
+    matches = [i for i in family if same_configuration(row, i)]
+    if row.get("source") != "PConline":
+        return family, matches
+    qualified = _qualified_identity(row)
+    if not qualified:
+        return family, matches
+    dated = by_identity.get(build_identity_key(qualified), [])
+    for item in dated:
+        if (not all(row.get(k) and row[k] == item.get(k) for k in
+                    ("screen_size", "refresh_rate", "memory_gb", "storage_gb"))
+                or not row.get("resolution")
+                or normalize_resolution(item.get("resolution")) != normalize_resolution(row["resolution"])):
+            continue
+        if same_configuration(qualified, item) and all(other is not item for other in matches):
+            matches.append(item)
+    return family or dated, matches
 
 
 def same_configuration(row, item):
     if (item.get("configuration_ambiguous") or row.get("configuration_ambiguous")
             or any(source_gpu_state(record) in {"conflict", "optional"} for record in (row, item))
             or not compatible_sku(row, item)):
+        return False
+    if row.get("source") == "PConline" and not all(_title_agrees(r) for r in (row, item)):
         return False
     if any(keyboard_status(row, field) in {"no", "optional", "conflict"} for field in KEYBOARD):
         return False
@@ -66,8 +147,59 @@ def same_listing(item, row, source):
     if item.get("source_urls", {}).get(source) != row["source_url"]:
         return False
     record = item if item.get("source_url") == row["source_url"] else item.get("listing_evidence", {}).get(source, {})
-    return (bool(row.get("title")) and record.get("title") == row["title"]
-            and record.get("source_product_id", row["source_product_id"]) == row["source_product_id"])
+    return (isinstance(record, dict) and bool(row.get("title")) and record.get("title") == row["title"]
+            and record.get("source_product_id", row["source_product_id"]) == row["source_product_id"]
+            and record.get("url", row["source_url"]) == row["source_url"]
+            and record.get("source_url", row["source_url"]) == row["source_url"])
+
+
+def _rebuildable(item, row):
+    """Missing legacy title on an already linked secondary listing, never a URL change."""
+    source = "PConline"
+    old = item.get("listing_evidence", {}).get(source, {})
+    links = item.get("source_urls", {})
+    if (source not in item["atomic_source_names"] or links.get(source) != row["source_url"]
+            or item.get("source_url") == row["source_url"]
+            or not any(item.get("source_url") and item["source_url"] == links.get(peer)
+                       for peer in item["atomic_source_names"] if peer != source)
+            or not isinstance(old, dict) or old.get("title") or old.get("price")
+            or any(old.get(k) not in (None, expected) for k, expected in (
+                ("source_product_id", row["source_product_id"]), ("source_url", row["source_url"]),
+                ("url", row["source_url"]), ("spec_url", row["spec_url"]), ("detail_url", row["spec_url"])))):
+        return False
+    if not all(_title_agrees(r, complete=True) for r in (row, item)):
+        return False
+    for key in ("screen_size", "refresh_rate", "memory_gb", "storage_gb"):
+        if type(row.get(key)) not in (int, float) or not row[key] > 0 or row[key] != item.get(key):
+            return False
+    resolution = normalize_resolution(row.get("resolution"))
+    if (not re.fullmatch(r"\d{3,5}×\d{3,5}", resolution)
+            or resolution != normalize_resolution(item.get("resolution"))):
+        return False
+    # title_fields can populate CPU/GPU, RAM and disk even on an empty detail page.
+    # Require an independent GPU reading and measurements unavailable in that fallback.
+    evidence = row.get("evidence") or {}
+    detail = evidence.get("gpu") or ""
+    gpu = gpu_model(row.get("gpu"), integrated=True)
+    return (bool(gpu) and isinstance(detail, str) and detail.strip() != row["title"].strip()
+            and gpu == gpu_model(detail, integrated=True) == gpu_model(item.get("gpu"), integrated=True))
+
+
+def _diagnostics():
+    return {"rows": 0, "detail_targets": 0, "detail_success": 0, "linked_mismatch": 0,
+            "discarded": Counter(), "failures": Counter(), "rebuilt": 0, "added": 0,
+            "refreshed": 0, "newer_quotes": 0}
+
+
+def _detail_failure(row):
+    if row.get("cache_fallback"):
+        return "cached_detail"
+    warning = str(row.get("crawl_warning") or "")
+    # Only publish bounded reason codes; exceptions can contain private URLs.
+    if re.fullmatch(r"detail_failed:(?:[A-Za-z]{1,24}(?:Error|Timeout)|Timeout|http_\d{3})"
+                    r"|detail_(?:delisted|specs_unavailable|risk_verification|identity_mismatch)|ranking_only", warning):
+        return warning
+    return "other_warning" if warning else "invalid_native"
 
 
 def attach_links(payload, batch):
@@ -79,54 +211,103 @@ def attach_links(payload, batch):
         for url in item.get("source_urls", {}).values():
             owners[url].append(item)
     before = sum(len(i["atomic_source_names"]) >= 2 for i in items)
-    additions = Counter()
-    refreshed = Counter()
-    prices = Counter()
+    diagnostics = {}
+    candidates = defaultdict(list)
     for source, rows in batch["sources"].items():
-        candidates = defaultdict(list)
+        report = diagnostics[source] = _diagnostics()
+        report["rows"] = len(rows)
+        report["retried"] = sum(bool(row.get("detail_retry")) for row in rows)
+        report["recovered"] = 0
+        native_ids = Counter(str(row.get("source_product_id")) for row in rows)
         for row in rows:
+            if row.get("gap_target") is not True:
+                report["discarded"]["not_targeted"] += 1
+                continue
+            report["detail_targets"] += 1
             if not native_detail(source, row):
+                report["failures"][_detail_failure(row)] += 1
                 continue
-            matches = [i for i in by_identity.get(build_identity_key(row), []) if same_configuration(row, i)]
+            report["detail_success"] += 1
+            report["recovered"] += int(bool(row.get("detail_retry")))
+            if native_ids[row["source_product_id"]] > 1:
+                report["discarded"]["duplicate_native_id"] += 1
+                continue
+            linked = owners.get(row["source_url"], [])
+            family, matches = _matching_items(row, by_identity)
+            if linked and not any(i is owner for i in matches for owner in linked):
+                report["linked_mismatch"] += 1
             if len(matches) != 1:
+                reason = "ambiguous_sku" if matches else ("configuration_mismatch" if family else "identity_missing")
+                report["discarded"][reason] += 1
                 continue
-            item = matches[0]
-            linked = owners.get(row["source_url"])
-            if linked:
-                if len(linked) != 1 or linked[0] is not item or not same_listing(item, row, source):
-                    continue
-            elif source in item["atomic_source_names"]:
+            candidates[source, id(matches[0])].append((source, matches[0], row, linked))
+
+    # Determine owners on the unchanged catalogue. Distinct providers are independent.
+    for group in candidates.values():
+        if len(group) != 1:
+            for source, *_ in group:
+                diagnostics[source]["discarded"]["competing_observations"] += 1
+            continue
+        source, item, row, linked = group[0]
+        report = diagnostics[source]
+        previous = time_key(item.get("price_checked_at"))
+        if linked and (len(linked) != 1 or linked[0] is not item):
+            report["discarded"]["url_collision"] += 1
+            continue
+        if not linked and source in item["atomic_source_names"]:
+            report["discarded"]["different_url"] += 1
+            continue
+        if linked and same_listing(item, row, source):
+            old = item.get("listing_evidence", {}).get(source, {})
+            # Replaying a rebuilt record must not unlock its first unverified quote.
+            rebuilt_at = time_key(old.get("rebuilt_at"))
+            if time_key(row["fetched_at"]) <= rebuilt_at:
+                report["discarded"]["unchanged"] += 1
                 continue
-            candidates[id(item)].append((item, row, bool(linked)))
-        for group in candidates.values():
-            if len(group) != 1:
+            if rebuilt_at and time_key(row.get("price_checked_at")) <= rebuilt_at:
+                row = {**row, "price": None}
+            if add_observation(item, row, source):
+                report["refreshed"] += 1
+            else:
+                report["discarded"]["unchanged"] += 1
+        elif linked:
+            if source != "PConline" or not _rebuildable(item, row):
+                report["discarded"]["unverified_listing"] += 1
                 continue
-            item, row, existing = group[0]
-            previous = time_key(item.get("price_checked_at"))
-            if existing:
-                if add_observation(item, row, source):
-                    refreshed[source] += 1
-                if time_key(item.get("price_checked_at")) > previous:
-                    prices[source] += 1
-                continue
+            evidence = item.setdefault("listing_evidence", {}).setdefault(source, {})
+            evidence.update({key: row[key] for key in (
+                "title", "source_product_id", "source_url", "spec_url", "fetched_at")})
+            evidence["rebuilt_at"] = row["fetched_at"]
+            add_observation(item, {key: value for key, value in row.items()
+                                   if key not in (*KEYBOARD, "price", "price_url", "price_checked_at")}, source)
+            report["rebuilt"] += 1
+        else:
             item.setdefault("source_urls", {})[source] = row["source_url"]
-            item.setdefault("source_ranks", {})[source] = row["source_rank"]
+            if type(row.get("source_rank")) is int and row["source_rank"] > 0:
+                item.setdefault("source_ranks", {})[source] = row["source_rank"]
             item.setdefault("listing_evidence", {})[source] = {
-                k: row[k] for k in ("title", "source_product_id", "source_url", "spec_url", "fetched_at")}
+                k: row[k] for k in ("title", "source_product_id", "source_url", "spec_url", "fetched_at",
+                                   "detail_sha256") if k in row}
+            if source == "PConline" and row.get("evidence", {}).get("pc_year"):
+                item["listing_evidence"][source]["launch_date"] = row["evidence"]["pc_year"]
             item["atomic_source_names"] = sorted(set(item["atomic_source_names"]) | {source})
             item["source_count"] = len(item["atomic_source_names"])
             item["source"] = "+".join(item["atomic_source_names"])
             if row.get("numeric_keypad") is not True or row.get("keyboard_backlight") is not True:
                 item["keyboard_unverified_sources"] = sorted(
                     set(item.get("keyboard_unverified_sources", [])) | {source})
-            additions[source] += 1
+            report["added"] += 1
             add_observation(item, row, source)
-            if time_key(item.get("price_checked_at")) > previous:
-                prices[source] += 1
-    payload["sources"] = sorted(set(payload["sources"]) | set(additions))
+        if time_key(item.get("price_checked_at")) > previous:
+            report["newer_quotes"] += 1
+
+    def totals(field):
+        return {name: data[field] for name, data in diagnostics.items() if data[field]}
+
+    payload["sources"] = sorted(set(payload["sources"]) | set(totals("added")))
     after = sum(len(i["atomic_source_names"]) >= 2 for i in items)
     stats = {"period": batch["period"], "total": len(items), "multi_before": before,
-             "multi_after": after, "added_links": dict(additions), "refreshed": dict(refreshed),
-             "newer_quotes": dict(prices)}
+             "multi_after": after, "added_links": totals("added"), "refreshed": totals("refreshed"),
+             "newer_quotes": totals("newer_quotes"), "rebuilt": totals("rebuilt"), "by_source": diagnostics}
     payload.setdefault("pipeline", {})["gap"] = stats
     return stats
