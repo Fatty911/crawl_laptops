@@ -329,8 +329,13 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
     specs = parse_specs(detail)
     if not specs:
         return unverified_detail(item, "detail_specs_unavailable")
-    cpu_raw = text_from_spec(specs, "CPU型号", "处理器型号", "CPU") or item["title"]
-    cpu = extract_cpu_model(cpu_raw)
+    return apply_detail_specs(item, specs)
+
+
+def apply_detail_specs(item, specs):
+    """Normalize a native parameter table without making a second network request."""
+    cpu_raw = text_from_spec(specs, "CPU型号", "处理器型号", "处理器", "CPU") or item["title"]
+    cpu = extract_cpu_model(re.sub(r"(?i)^AMD(?=锐龙)", "AMD ", cpu_raw))
     cpu_brand, cpu_family = parse_cpu_fields(cpu_raw)
     gpu = text_from_spec(specs, "显卡芯片", "显卡型号") or item["gpu"]
     product_form = clean_text("；".join(v for k, v in specs.items() if k in {"产品类型", "产品定位", "产品特点", "包装清单"}))
@@ -355,6 +360,10 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
             "evidence": {
                 "cpu": cpu_raw,
                 "product_form": product_form,
+                "pc_model": text_from_spec(specs, "型号别称", "产品名称"),
+                "pc_year": text_from_spec(specs, "上市时间"),
+                "memory_gb": text_from_spec(specs, "内存容量"),
+                "storage_gb": text_from_spec(specs, "硬盘容量", "存储容量"),
             },
         }
     )

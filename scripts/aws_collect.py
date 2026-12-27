@@ -18,7 +18,7 @@ import time
 import requests
 import yaml
 
-from scripts import crawl_jd as jd, crawl_pconline as pc, crawl_zol as zol
+from scripts import crawl_jd as jd, crawl_pconline as pc, crawl_zol as zol, pc_focus
 from scripts.aws_batch import (BACKFILL, BEIJING, GAP_START, HOSTS, MAX_ROWS, MIN_ROWS,
                                atomic, check_rows, gap_slot, valid_link)
 from scripts.aws_mihomo import CONTROLLER, MIXED_PORT, POOL, PROVIDER, UNIT, TYPES, config
@@ -220,21 +220,93 @@ class RequestPacer:
             return True
 
 
+_PC_RETRY_LIMIT = 8
+_PC_RETRY_WARNINGS = frozenset({"detail_failed:ProxyError", "detail_failed:ConnectTimeout",
+                               "detail_failed:ReadTimeout"})
+
+
+def _pc_gap_transport(session, *, second_pass=False):
+    # Preserve the normal connection budget on first contact. A HTTP reply,
+    # including a refusal or Retry-After, must not be resent by the adapter.
+    connections = 0 if second_pass else 3
+    for adapter in set(session.adapters.values()):
+        adapter.max_retries = adapter.max_retries.new(
+            total=connections, connect=connections, read=False, status=0, redirect=0,
+            other=0, status_forcelist=(), respect_retry_after_header=False)
+
+
+def _pc_gap_observation(session, card):
+    from copy import deepcopy
+
+    # No failed detail fields or cached observations may seed a new attempt.
+    row = observe(pc, session, deepcopy(card), None)
+    if row.get("cache_fallback") or any(row.get(k) != card.get(k) for k in (
+            "source", "source_product_id", "source_url", "source_rank", "atomic_source_names", "title", "gap_target")):
+        return dict(card, crawl_warning="detail_identity_mismatch", fetched_at=row["fetched_at"])
+    return row
+
+
+def _finish_pc_gap(cards, records, referer, deadline, pacer):
+    # The worker pool interleaves targets. Iterate the original prioritized
+    # listing order and replace in place by native ID, never by worker order.
+    by_id = {row["source_product_id"]: row for row in records}
+    retries = []
+    skipped = 0
+    for card in cards.values():
+        key = card["source_product_id"]
+        row = by_id.get(key)
+        if row is None:
+            # A deadline may stop a worker before it reaches this real card.
+            by_id[key] = dict(card, gap_target=False, crawl_warning="ranking_only",
+                              fetched_at=datetime.now(timezone.utc).isoformat())
+            skipped += 1
+        elif (card.get("gap_target") is True and row.get("gap_target") is True
+              and not row.get("cache_fallback") and row.get("crawl_warning") in _PC_RETRY_WARNINGS):
+            retries.append(card)
+
+    attempted = recovered = 0
+    if retries and time.monotonic() < deadline:
+        with session_for(referer, pacer, deadline) as session:
+            _pc_gap_transport(session, second_pass=True)
+            for card in retries[:_PC_RETRY_LIMIT]:
+                # Leave room for the detail request's 25-second timeout. The
+                # shared pacer still validates every actual send and redirect.
+                if max(time.monotonic(), getattr(pacer, "next_start", 0)) + 25 >= deadline:
+                    break
+                key = card["source_product_id"]
+                fresh = _pc_gap_observation(session, card)
+                attempted += 1
+                by_id[key] = dict(fresh, detail_retry=by_id[key]["crawl_warning"])
+                recovered += int(not fresh.get("crawl_warning"))
+    stats = dict(eligible=len(retries), attempted=attempted, recovered=recovered,
+                 deferred=len(retries) - attempted, ranking_only=skipped)
+    print("PConline gap detail retry", json.dumps(stats, sort_keys=True), flush=True)
+    return list(by_id.values())
+
+
 def parallel_details(source, cards, previous, deadline, *, gap=False, pacer):
     # Bound parallelism and keep one independent HTTP session per worker.
     targets = list(cards.values())
     module, _, referer = SOURCES[source]
+    pc_gap = gap and source == "PConline"
     if source == "ZOL" and not previous and not gap:
         targets.extend(discovery(cards))
 
     def fetch(chunk):
         result = []
         with session_for(referer, pacer, deadline) as session:
+            if pc_gap:
+                _pc_gap_transport(session)
             for index, card in enumerate(chunk):
                 if time.monotonic() >= deadline:
                     break
+                if pc_gap and card.get("gap_target") is not True:
+                    continue
                 if index % 10 == 0:
                     print(source, index, "/", len(chunk), "healthy", check_live(), flush=True)
+                if pc_gap:
+                    result.append(_pc_gap_observation(session, card))
+                    continue
                 prior = previous.get(card["source_product_id"])
                 row = reuse(card, prior, datetime.now(timezone.utc)) or observe(module, session, card, prior)
                 if "discovery_rank" in card:
@@ -250,6 +322,8 @@ def parallel_details(source, cards, previous, deadline, *, gap=False, pacer):
     workers = 4 if source == "ZOL" else 2
     with ThreadPoolExecutor(max_workers=workers) as pool:
         records = [r for chunk in pool.map(fetch, (targets[i::workers] for i in range(workers))) for r in chunk]
+    if pc_gap:
+        records = _finish_pc_gap(cards, records, referer, deadline, pacer)
     records.sort(key=lambda row: row["source_rank"])
     if not gap:
         check_rows(source, records)
@@ -311,6 +385,7 @@ def choose_ranked(source, cards, peers, *, gap=False):
     """Rank only current, real cards. A scheduling match never grants a link or evidence."""
     ranked = sorted(cards.values(), key=lambda r: r["source_rank"])
     index, families, refresh = {}, {}, {}
+    pc_missing = pc_focus.missing_index(target_priorities(peers)) if gap and source == "PConline" else {}
 
     def family(r):
         return normalize_brand(r.get("brand"), r.get("title", "")), canonical_model_family(r)
@@ -343,6 +418,10 @@ def choose_ranked(source, cards, peers, *, gap=False):
                        for level, item in index.get(build_identity_key(probe), []) if compatible_sku(probe, item)]
             if targets:
                 return (*min(targets), row["source_rank"])
+        if pc_missing:
+            hint = pc_focus.hint_priority(row, pc_missing)
+            if hint is not None:
+                return (min(5, hint + 1), row["source_rank"], row["source_rank"])
         # A title without the CPU can still warrant a detail request. Never
         # attach the URL on this clue alone.
         related = gap and any(compatible_sku(probe, item) for item in families.get(family(probe), []))
@@ -384,7 +463,11 @@ def gap_pages(source, day, peers=None):
     offset = slot * limit % max(1, len(high))
     ordered = high[offset:] + high[:offset] + [page for _, page in sorted(wanted)]
     focus = list(dict.fromkeys(ordered))[:limit]
-    return list(dict.fromkeys([1, *focus, *range(start, start + width)]))[:width + 1]
+    normal = list(dict.fromkeys([1, *focus, *range(start, start + width)]))[:width + 1]
+    if source != "PConline" or not peers:
+        return normal
+    needed = pc_focus.missing_index(target_priorities(peers))
+    return pc_focus.followup_pages(normal, peers.get("pc_history", ()), needed, slot)
 
 
 def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
@@ -395,15 +478,25 @@ def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
     cards = {}
     with session_for(referer, pacer, deadline) as session:
         scan = gap_pages(source, gap_day, peers) if gap_day else range(1, pages + 1)
-        for page in scan:
+        if source == "PConline" and gap_day:
+            _pc_gap_transport(session)
+        for number, page in enumerate(scan):
+            # Leave time for real detail pages. Extra discovery is optional.
+            if gap_day and source == "PConline" and number >= pages + 1 and deadline - time.monotonic() < 900:
+                break
             if time.monotonic() >= deadline:
                 break
             check_live()
             try:
                 rows = ranking(source, page, session)
-            except requests.RequestException:
-                if source == "PConline" and page > 1 and time.monotonic() < deadline:
-                    continue
+            except requests.RequestException as exc:
+                status = getattr(exc.response, "status_code", None)
+                if source == "PConline":
+                    if status in (401, 403, 429):
+                        raise
+                    transient = isinstance(exc, (requests.exceptions.ProxyError, requests.Timeout))
+                    if time.monotonic() < deadline and (page > 1 or (gap_day and transient)):
+                        continue
                 if len(cards) < MIN_ROWS:
                     raise
                 break
@@ -483,6 +576,7 @@ def worker(directory, cache, gap_day=None):
         if (gap_slot(gap_day) is None or gap_day != now.strftime("%Y%m%d")
                 or not GAP_START <= (now.hour, now.minute) < (16, 0) or not old.get("published")):
             raise ValueError("invalid gap worker window or target snapshot")
+        old["pc_history"] = pc_focus.past_cards(directory, gap_day)
     deadline = time.monotonic() + COLLECTION_SECONDS
     pacer = RequestPacer()
 
