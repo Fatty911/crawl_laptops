@@ -19,6 +19,25 @@
     }
   },
   {
+    "url": "https://product.pconline.com.cn/notebook/acer/2261339.html",
+    "title": "宏碁传奇Go AI(R7-8845H/16GB/1TB/16英寸)",
+    "checked_at": "2026-12-27T05:35:09.814670+00:00",
+    "detail_sha256": "a593c9cfa07ff805bbb1a0bb08a7d261cc8be892bb01d5de6e8eecc1fde23149",
+    "price": 4299.0,
+    "specs": {
+      "型号别称": "传奇Go AI(R7-8845H/16GB/1TB/16英寸)",
+      "处理器": "AMD锐龙7 8845H",
+      "显卡类型": "核芯显卡",
+      "显卡芯片": "AMD Radeon 780M",
+      "屏幕尺寸": "16英寸",
+      "屏幕分辨率": "1920×1200",
+      "屏幕刷新率": "60Hz",
+      "内存容量": "16GB",
+      "硬盘容量": "1TB SSD",
+      "上市时间": "2024年 ,6月"
+    }
+  },
+  {
     "url": "https://product.pconline.com.cn/notebook/asus/2632379.html",
     "title": "华硕天选6 Pro 锐龙版(R9-9955HX/16GB/1TB/RTX5070/2.5K/165Hz)",
     "checked_at": "2026-12-27T05:12:55.448706+00:00",
@@ -116,6 +135,25 @@
       "内存容量": "32GB",
       "硬盘容量": "1TB SSD",
       "上市时间": "2024年"
+    }
+  },
+  {
+    "url": "https://product.pconline.com.cn/notebook/lenovo/2608919.html",
+    "title": "联想拯救者Y9000P至尊版 2025(酷睿Ultra9 275HX/64GB/2TB/RTX5090/2.5K/240Hz)",
+    "checked_at": "2026-12-27T05:35:20.716277+00:00",
+    "detail_sha256": "d3b83f67771ea13629bc1c8cb63165c76580a44dd9a68aca353c298c929792f2",
+    "price": 29499.0,
+    "specs": {
+      "型号别称": "拯救者Y9000P至尊版 2025(酷睿Ultra9 275HX/64GB/2TB/RTX5090/2.5K/240Hz)",
+      "处理器": "Intel Core Ultra 9 275HX",
+      "显卡类型": "独立显卡",
+      "显卡芯片": "NVIDIA GeForce RTX 5090",
+      "屏幕尺寸": "16英寸",
+      "屏幕分辨率": "2560×1600",
+      "屏幕刷新率": "240Hz",
+      "内存容量": "64GB",
+      "硬盘容量": "2TB SSD",
+      "上市时间": "2025年 ,4月"
     }
   },
   {

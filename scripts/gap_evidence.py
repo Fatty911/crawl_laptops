@@ -71,44 +71,57 @@ def _title_agrees(row, *, complete=False):
             and (not row.get("dedicated_gpu") or gpu_model(title) == gpu_model(row.get("gpu"))))
 
 
-def _qualified_identity(row):
-    """A missing year is only recoverable from the same model's dated detail table."""
-    year = str(row.get("evidence", {}).get("pc_year") or "")
-    match = re.fullmatch(r"(20[12]\d)年(?:\s*[,，]?\s*\d{1,2}月)?", year)
+def _qualified_identities(row):
+    """Project only explicit information from the native model and its parameter table."""
+    details = row.get("evidence") or {}
     title = row["title"]
-    if not match or re.search(r"20[12]\d", re.split(r"[(（]", title, maxsplit=1)[0]):
-        return None
-    details = row["evidence"]
     alias = details.get("pc_model")
     if (not isinstance(alias, str) or not alias or not title.endswith(alias)
-            or details.get("cpu") == title or details.get("gpu") == title
             or not all(details.get(k) for k in ("cpu", "memory_gb", "storage_gb", "gpu"))
+            or details["cpu"] == title or details["gpu"] == title
             or not _title_agrees(row, complete=True)
             or any(parse_capacity_gb(details[k]) != row[k] for k in ("memory_gb", "storage_gb"))):
-        return None
-    # Retain every family token. Do not discard an edition, screen size or existing year.
+        return
     base = re.split(r"[（(]", title, maxsplit=1)[0].strip()
-    return dict(row, model_identity=base + " " + match[1])
+    launch = re.fullmatch(r"(20[12]\d)年(?:\s*[,，]?\s*(?:0?[1-9]|1[0-2])月)?",
+                          str(details.get("pc_year") or ""))
+    if not launch:
+        return
+    year = launch[1]
+    years = re.findall(r"(?<!\d)20[12]\d(?!\d)", title)
+    if not years:
+        yield dict(row, model_identity=base + " " + year)
+    elif years != [year]:
+        return
+    # Only commute the adjacent edition and year, never erase either token.
+    if base.endswith(year) and base[:-4].rstrip().endswith("至尊版"):
+        stem = base[:-4].rstrip()[:-3].strip()
+        if stem and not re.search(r"20[12]\d", stem):
+            yield dict(row, model_identity=f"{stem} {year}至尊版")
+    # A literal size inside the specification suffix can be part of the
+    # model at the other provider. A bare number cannot be inferred as inches.
+    sizes = re.findall(r"(?<![\d.])(\d{2}(?:\.\d+)?)\s*英寸", alias)
+    if (len(sizes) == 1 and 10 <= float(sizes[0]) <= 20 and float(sizes[0]) == row.get("screen_size")
+            and "英寸" not in base and re.search(r"[（(].*英寸.*[）)]", alias)):
+        yield dict(row, model_identity=base + " " + sizes[0] + "英寸")
 
 
 def _matching_items(row, by_identity):
     family = by_identity.get(build_identity_key(row), [])
     matches = [i for i in family if same_configuration(row, i)]
-    if row.get("source") != "PConline":
-        return family, matches
-    qualified = _qualified_identity(row)
-    if not qualified:
-        return family, matches
-    dated = by_identity.get(build_identity_key(qualified), [])
-    for item in dated:
-        if (not all(row.get(k) and row[k] == item.get(k) for k in
-                    ("screen_size", "refresh_rate", "memory_gb", "storage_gb"))
-                or not row.get("resolution")
-                or normalize_resolution(item.get("resolution")) != normalize_resolution(row["resolution"])):
-            continue
-        if same_configuration(qualified, item) and all(other is not item for other in matches):
-            matches.append(item)
-    return family or dated, matches
+    if row.get("source") == "PConline":
+        for qualified in _qualified_identities(row):
+            dated = by_identity.get(build_identity_key(qualified), [])
+            family = family or dated
+            for item in dated:
+                if (not all(row.get(k) and row[k] == item.get(k) for k in
+                            ("screen_size", "refresh_rate", "memory_gb", "storage_gb"))
+                        or not row.get("resolution")
+                        or normalize_resolution(item.get("resolution")) != normalize_resolution(row["resolution"])):
+                    continue
+                if same_configuration(qualified, item) and all(other is not item for other in matches):
+                    matches.append(item)
+    return family, matches
 
 
 def same_configuration(row, item):
