@@ -15,6 +15,7 @@ from scripts.aws_batch import ASSET, check_batch, lineage, tag, digest
 from scripts.gap_evidence import attach_links, native_detail, _title_agrees
 from scripts.merge_data import revalidate_payload, utc_now
 from scripts.pc_reviewed import PRODUCT, observations
+from scripts.pc_series import valid_proof
 from scripts.verify_publish_superset import missing_configurations
 
 
@@ -35,7 +36,14 @@ def reviewed_rows(cards):
     for url, fact in observations().items():
         # A current manual check must refer to an observed listing. Do not copy
         # its earlier price, eligibility, warning, timestamp or historical rank.
-        if fact.get("disputed_pair") or cards.get(url) != fact["title"]:
+        if fact.get("disputed_pair"):
+            continue
+        series = fact.get("series_proof")
+        # A checked native series card can supply a second discovery path
+        # when there is no ranking record, but cannot override a changed title.
+        if url in cards and cards[url] != fact["title"]:
+            continue
+        if not series and url not in cards:
             continue
         title = fact["title"]
         row = dict(pc.title_fields(title), title=title, model=title, source="PConline",
@@ -43,6 +51,10 @@ def reviewed_rows(cards):
                    source_product_id=PRODUCT.fullmatch(url)[1], brand=pc.infer_brand(title),
                    fetched_at=fact["checked_at"], price=fact["price"], price_url=url[:-5] + "_detail.html",
                    price_checked_at=fact["checked_at"], detail_sha256=fact["detail_sha256"], gap_target=True)
+        if series:
+            row.update(series_proof=series, series_url=fact["series_url"], detail_title=fact["detail_title"])
+            if not valid_proof(row):
+                raise ValueError("inconsistent series evidence")
         pc.apply_detail_specs(row, fact["specs"])
         if not native_detail("PConline", row) or not _title_agrees(row, complete=True):
             continue

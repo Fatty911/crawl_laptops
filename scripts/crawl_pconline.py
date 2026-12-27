@@ -329,6 +329,14 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
     specs = parse_specs(detail)
     if not specs:
         return unverified_detail(item, "detail_specs_unavailable")
+    if item.get("gap_target") is True and final_url == detail_url:
+        if __package__:
+            from .pc_series import series_url
+        else:
+            from pc_series import series_url
+        series = series_url(detail)
+        if series:
+            item["series_url"] = series
     return apply_detail_specs(item, specs)
 
 

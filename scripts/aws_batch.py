@@ -90,6 +90,32 @@ def check_rows(source, rows, *, archive=False):
         seen.add(key)
 
 
+def series_members(rows):
+    """Validate rankless siblings separately. Neither estimates nor padding count as observations."""
+    from scripts.pc_series import valid_proof
+    known = {r["source_product_id"] for r in rows}
+    variants = []
+    for parent in rows:
+        children = parent.get("pc_siblings", [])
+        if not isinstance(children, list) or len(children) + len(variants) > 8:
+            raise ValueError("invalid series detail budget")
+        for child in children:
+            if (parent.get("gap_target") is not True or parent.get("crawl_warning") or parent.get("cache_fallback")
+                    or not valid_proof(child) or "pc_siblings" in child
+                    or child["source_product_id"] in known
+                    or child["series_proof"]["url"] != parent.get("series_url")
+                    or child.get("series_url") != parent.get("series_url")
+                    or parent.get("spec_url") != parent["source_url"][:-5]+"_detail.html"
+                    or not re.fullmatch(r"[1-9][0-9]{0,19}", parent["source_product_id"])
+                    or parent["source_url"] != child["source_url"].rsplit("/", 1)[0] + "/" + parent["source_product_id"] + ".html"):
+                raise ValueError("invalid series detail or duplicate product")
+            known.add(child["source_product_id"])
+            variants.append(child)
+    if len(variants) + len(rows) > MAX_ROWS:
+        raise ValueError("series observations exceed the PConline batch budget")
+    return variants
+
+
 def check_batch(data, expected, cycle, commit):
     if len(data) > MAX_BYTES or digest(data) != expected:
         raise ValueError("raw batch size or digest mismatch")
@@ -114,6 +140,24 @@ def check_batch(data, expected, cycle, commit):
         raise ValueError("missing source accounting")
     for source, rows in sources.items():
         check_rows(source, rows)
+        if any("series_proof" in r for r in rows):
+            raise ValueError("series observations cannot carry a ranking")
+        if any("pc_siblings" in r for r in rows):
+            if source != "PConline" or batch.get("kind") != "gap":
+                raise ValueError("series observations require a PConline gap batch")
+            series_members(rows)
+            parents = [r for r in rows if r.get("pc_siblings")]
+            if len({r["series_url"] for r in parents}) > 3:
+                raise ValueError("too many PConline series")
+            for parent in parents:
+                seed_time = datetime.fromisoformat(parent.get("fetched_at") or "")
+                if not seed_time.tzinfo or seed_time < started:
+                    raise ValueError("stale series parent")
+                for row in parent["pc_siblings"]:
+                    observed = datetime.fromisoformat(row.get("fetched_at") or "")
+                    if (not observed.tzinfo or observed < seed_time
+                            or observed.astimezone(BEIJING).strftime("%Y%m%d") != cycle):
+                        raise ValueError("stale series observation")
         if batch.get("kind") == "gap" and len(rows) > MAX_ROWS:
             raise ValueError("gap source exceeds daily budget")
     for source, proof in batch.get("carried", {}).items():

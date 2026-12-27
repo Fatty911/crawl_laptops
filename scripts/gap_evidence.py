@@ -4,7 +4,8 @@ from collections import Counter, defaultdict
 import re
 from urllib.parse import urlsplit
 
-from scripts.aws_batch import valid_link
+from scripts.aws_batch import series_members, valid_link
+from scripts.pc_series import valid_proof
 from scripts.catalog_evidence import exact_variant, gpu_model
 from scripts.catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
 from scripts.crawler_utils import normalize_resolution, parse_capacity_gb
@@ -124,7 +125,35 @@ def _matching_items(row, by_identity):
     return family, matches
 
 
+def _series_agrees(row, item):
+    """Require two titles, a direct product sheet and complete measurements."""
+    if not valid_proof(row) or row.get("series_url") != row["series_proof"]["url"]:
+        return False
+    if row.get("price") and (row.get("price_url") != row["spec_url"]
+                             or row.get("price_checked_at") != row.get("fetched_at")):
+        return False
+    evidence = row.get("evidence") or {}
+    alias = evidence.get("pc_model") or ""
+    title = "".join(row["detail_title"].split())
+    if (not alias or not title.endswith("".join(alias.split()))
+            or not _title_agrees(row, complete=True) or not _title_agrees(item, complete=True)
+            or not evidence.get("cpu") or evidence["cpu"] == row["title"]
+            or canonical_cpu_identity({"cpu": evidence["cpu"]}) != canonical_cpu_identity(row)
+            or not evidence.get("gpu") or evidence["gpu"] == row["title"]
+            or any(not row.get(k) or row[k] != item.get(k)
+                   for k in ("memory_gb", "storage_gb", "refresh_rate", "screen_size"))
+            or any(parse_capacity_gb(evidence.get(k)) != row[k] for k in ("memory_gb", "storage_gb"))
+            or not row.get("resolution")
+            or normalize_resolution(row["resolution"]) != normalize_resolution(item.get("resolution"))):
+        return False
+    if row.get("dedicated_gpu") is True:
+        return bool(gpu_model(evidence["gpu"])) and gpu_model(evidence["gpu"]) == gpu_model(row["gpu"])
+    return row.get("dedicated_gpu") is False and item.get("dedicated_gpu") is False
+
+
 def same_configuration(row, item):
+    if "series_proof" in row and not _series_agrees(row, item):
+        return False
     if (item.get("configuration_ambiguous") or row.get("configuration_ambiguous")
             or any(source_gpu_state(record) in {"conflict", "optional"} for record in (row, item))
             or not compatible_sku(row, item)):
@@ -228,6 +257,11 @@ def attach_links(payload, batch):
     candidates = defaultdict(list)
     for source, rows in batch["sources"].items():
         report = diagnostics[source] = _diagnostics()
+        if source == "PConline" and batch.get("kind") == "gap":
+            variants = series_members(rows)
+            report["ranking_rows"] = len(rows)
+            report["series_details"] = len(variants)
+            rows = [*rows, *variants]
         report["rows"] = len(rows)
         report["retried"] = sum(bool(row.get("detail_retry")) for row in rows)
         report["recovered"] = 0
@@ -247,6 +281,9 @@ def attach_links(payload, batch):
                 continue
             linked = owners.get(row["source_url"], [])
             family, matches = _matching_items(row, by_identity)
+            if linked and "series_proof" in row:
+                report["discarded"]["already_linked"] += 1
+                continue
             if linked and not any(i is owner for i in matches for owner in linked):
                 report["linked_mismatch"] += 1
             if len(matches) != 1:
@@ -300,7 +337,7 @@ def attach_links(payload, batch):
                 item.setdefault("source_ranks", {})[source] = row["source_rank"]
             item.setdefault("listing_evidence", {})[source] = {
                 k: row[k] for k in ("title", "source_product_id", "source_url", "spec_url", "fetched_at",
-                                   "detail_sha256") if k in row}
+                                   "detail_sha256", "detail_title", "series_proof") if k in row}
             if source == "PConline" and row.get("evidence", {}).get("pc_year"):
                 item["listing_evidence"][source]["launch_date"] = row["evidence"]["pc_year"]
             item["atomic_source_names"] = sorted(set(item["atomic_source_names"]) | {source})
@@ -310,6 +347,8 @@ def attach_links(payload, batch):
                 item["keyboard_unverified_sources"] = sorted(
                     set(item.get("keyboard_unverified_sources", [])) | {source})
             report["added"] += 1
+            if "series_proof" in row:
+                report["series_added"] = report.get("series_added", 0) + 1
             add_observation(item, row, source)
         if time_key(item.get("price_checked_at")) > previous:
             report["newer_quotes"] += 1

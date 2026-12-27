@@ -57,6 +57,32 @@
     }
   },
   {
+    "url": "https://product.pconline.com.cn/notebook/asus/2645800.html",
+    "title": "华硕天选6 Pro 酷睿版(酷睿Ultra9 275HX/32GB/1TB/RTX5060/2.5K/165Hz)",
+    "checked_at": "2026-12-27T06:02:33.925767+00:00",
+    "detail_sha256": "14e5f7c3c83e3b609ead96c9b06e1b8b77e5185a77fa333e294e5cbcabcab4ef",
+    "price": 10999.0,
+    "specs": {
+      "型号别称": "天选6 Pro 酷睿版(酷睿Ultra9 275HX/32GB/1TB/RTX5060/2.5K/165Hz)",
+      "处理器": "Intel Core Ultra 9 275HX",
+      "显卡类型": "独立显卡",
+      "显卡芯片": "NVIDIA GeForce RTX 5060",
+      "屏幕尺寸": "16英寸",
+      "屏幕分辨率": "2560×1600",
+      "屏幕刷新率": "165Hz",
+      "内存容量": "32GB",
+      "硬盘容量": "1TB SSD",
+      "上市时间": "2025年 ,5月"
+    },
+    "series_proof": {
+      "url": "https://product.pconline.com.cn/notebook/series/445796.html",
+      "title": "华硕 天选6 Pro 酷睿版(酷睿Ultra9 275HX/32GB/1TB/RTX5060/2.5K/165Hz)",
+      "sha256": "be35785a84f784fb049a13ae42c28b28988f7d470382fdf1be0ee597d4191e88"
+    },
+    "series_url": "https://product.pconline.com.cn/notebook/series/445796.html",
+    "detail_title": "华硕天选6 Pro 酷睿版(酷睿Ultra9 275HX/32GB/1TB/RTX5060/2.5K/165Hz)"
+  },
+  {
     "url": "https://product.pconline.com.cn/notebook/asus/2891771.html",
     "title": "华硕天选7 Pro Max(R9-9955HX/32GB/1TB/RTX5070Ti/2.5K/300Hz)",
     "checked_at": "2026-12-27T05:10:43.063693+00:00",

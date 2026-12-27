@@ -545,6 +545,15 @@ def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
             details = parallel_details(source, cards, previous, deadline, gap=bool(gap_day), pacer=pacer)
             for row in details:
                 row.pop("refresh_detail", None)
+            if source == "PConline" and gap_day and peers and peers.get("published"):
+                from scripts.pc_siblings import collect as collect_siblings
+
+                # The enclosing ranking session uses the same isolation and pacer.
+                # Optional series reads get a single attempt per URL.
+                _pc_gap_transport(session, second_pass=True)
+                focus = pc_focus.missing_index(target_priorities(peers))
+                return collect_siblings(session, details + observed, peers["published"], focus, deadline,
+                                        slot=gap_slot(gap_day) or 0)
             return details + observed
         records, hits, jd_misses = [], 0, 0
         for key, card in cards.items():
