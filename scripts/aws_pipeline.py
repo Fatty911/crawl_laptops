@@ -321,10 +321,50 @@ def previous_pool_failure(started):
     return len(proof) == 1 and bool(re.fullmatch("[a-f0-9]{32}", proof.pop() or ""))
 
 
+def deferred_pool_proof(started, now, count):
+    """Require the readiness-only returns of this day's controller, in order."""
+    unit = "crawl-laptops.service"
+    data = subprocess.check_output([
+        "journalctl", "--no-pager", "-o", "json", "-n", "320", "-u", unit,
+        "--output-fields=MESSAGE,_SYSTEMD_INVOCATION_ID,_UID,_COMM,_SYSTEMD_UNIT",
+        "--since", f"@{int(started.timestamp())}", "--until", f"@{int(now.timestamp())}"], timeout=10)
+    runs = []
+    for record in map(json.loads, data.splitlines()):
+        if (record.get("_UID") != "0" or record.get("_COMM") != "python3"
+                or record.get("_SYSTEMD_UNIT") != unit):
+            continue
+        match = re.fullmatch(r"gap pool unavailable before collection ([0-9]+)", record.get("MESSAGE", ""))
+        if not match or int(record["__REALTIME_TIMESTAMP"]) / 1_000_000 < started.timestamp():
+            continue
+        invocation = record.get("_SYSTEMD_INVOCATION_ID", "")
+        if (not re.fullmatch("[a-f0-9]{32}", invocation) or invocation in runs
+                or int(match[1]) != len(runs)+1):
+            return False
+        runs.append(invocation)
+    return len(runs) == count
+
+
 def uncollected_gap(folder, state, now):
-    """Allow a version change before the second try only if no data can be rebound."""
-    if (set(state) != {"commit", "period", "started", "attempts", "baseline_sha256"}
-            or state["attempts"] != 1 or not re.fullmatch("[a-f0-9]{40}", state["commit"])
+    """Change controllers only for a proven pre-collection failure, never captured bytes."""
+    keys = {"commit", "period", "started", "attempts", "baseline_sha256"}
+    failures = state.get("pool_failures", 0)
+    prior = state.get("pool_predecessors", [])
+    if type(failures) is not int or not 0 <= failures < 3:
+        return False
+    if failures:
+        keys.add("pool_failures")
+        if "empty_attempt_commit" in state:
+            keys.add("empty_attempt_commit")
+            if not re.fullmatch("[a-f0-9]{40}", state["empty_attempt_commit"]):
+                return False
+        if prior:
+            keys.add("pool_predecessors")
+            if (not isinstance(prior, list) or len(prior) >= failures
+                    or any(not re.fullmatch("[a-f0-9]{40}", ref) for ref in prior)):
+                return False
+    legacy = not failures or "empty_attempt_commit" in state
+    if (set(state) != keys or type(state["attempts"]) is not int or state["attempts"] != int(legacy)
+            or not re.fullmatch("[a-f0-9]{40}", state["commit"])
             or state["period"] != folder.name or folder.name != now.strftime("%Y%m%d")
             or (now.hour, now.minute) > (15, 30) or not empty_gap_plan(folder)):
         return False
@@ -343,7 +383,8 @@ def uncollected_gap(folder, state, now):
     return (sha == state["baseline_sha256"] == json.loads(assets[routes.MANIFEST])["latestSha256"]
             and sha == freeze_peer_targets(folder)
             and json.loads((folder / "peer-targets.json").read_bytes()) == json.loads(raw)["items"]
-            and previous_pool_failure(started))
+            and (not legacy or previous_pool_failure(started))
+            and (not failures or deferred_pool_proof(started, now, failures)))
 
 
 def tick(directory, now, commit, *, gap=False):
@@ -379,7 +420,10 @@ def tick(directory, now, commit, *, gap=False):
     # captured bytes and published Release, never rebound to a newer commit.
     reconcile = state.get("runs") and state["runs"][-1].get("failed") and path.exists()
     if gap and state["commit"] != commit and not reconcile and uncollected_gap(folder, state, local):
-        state["empty_attempt_commit"] = state["commit"]
+        if state.get("pool_failures"):
+            state.setdefault("pool_predecessors", []).append(state["commit"])
+        else:
+            state["empty_attempt_commit"] = state["commit"]
         state["commit"] = commit
     if state["commit"] != commit and not reconcile:
         # An isolated source can be retried after a transport fix. Never relabel

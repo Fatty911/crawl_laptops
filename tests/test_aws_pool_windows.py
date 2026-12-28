@@ -32,6 +32,21 @@ def test_rotate_over_unique_endpoints(n):
         pool.select_nodes(nodes, -1)
 
 
+def test_repartition_after_both_windows_without_reusing_health():
+    nodes = [dict(name=str(i), server=f"host-{i}.invalid", port=443,
+                  type="vless" if i < 48 else "hysteria2") for i in range(91)]
+    first, second, third = [pool.select_nodes(nodes, i) for i in range(3)]
+    assert [len(group) for group in (first, second, third)] == [48, 43, 48]
+    assert {n["server"] for n in first}.isdisjoint({n["server"] for n in second})
+    successes = {next(n["server"] for n in group if n["type"] == "vless") for group in (first, second)}
+    assert len(successes) == 2
+    assert successes <= {n["server"] for n in third}
+    assert all(n["type"] == "vless" and "alive" not in n for n in third)
+    # A different subscription may have another predominant protocol.
+    other = [dict(n, type="ss" if n["type"] == "vless" else "vless") for n in nodes]
+    assert all(n["type"] == "ss" for n in pool.select_nodes(other, 2))
+
+
 def plan(tmp_path, monkeypatch, legacy=True):
     folder = tmp_path/"gaps"/DAY
     folder.mkdir(parents=True)
@@ -165,6 +180,57 @@ def test_legacy_plan_requires_the_same_failed_service_invocation(tmp_path, monke
         events[1] = other
         with pytest.raises(ValueError, match="frozen batch"):
             pipeline.tick(folder, NOW, NEW, gap=True)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_pool_preflight_upgrade_retains_counters_plan_and_old_refs(tmp_path, monkeypatch, legacy):
+    folder = plan(tmp_path, monkeypatch)
+    previous = ledger(folder)
+    controller = "c"*40
+    progress = dict(previous, attempts=int(legacy), pool_failures=1, commit=controller)
+    if legacy:
+        progress["empty_attempt_commit"] = OLD
+    batch.atomic(folder/"state.json", progress)
+    monkeypatch.setattr(pipeline, "previous_pool_failure", lambda started: legacy)
+    monkeypatch.setattr(pipeline, "deferred_pool_proof", lambda start, now, count: count == 1)
+    windows = observe_starts(monkeypatch, tmp_path)
+    def failure():
+        raise pipeline.ProxyError("not ready")
+    monkeypatch.setattr(pipeline, "check_live", failure)
+    monkeypatch.setattr(pipeline, "isolated_worker", lambda *a: pytest.fail("worker started"))
+    assert pipeline.tick(folder, NOW, NEW, gap=True) == "retry"
+    assert windows == [1+int(legacy)]
+    assert ledger(folder) == dict(progress, pool_predecessors=[controller], pool_failures=2, commit=NEW)
+
+
+def test_no_rebinding_with_an_incomplete_or_used_plan(tmp_path, monkeypatch):
+    folder = plan(tmp_path, monkeypatch)
+    monkeypatch.setattr(pipeline, "previous_pool_failure", lambda started: True)
+    monkeypatch.setattr(pipeline, "deferred_pool_proof", lambda *args: True)
+    now = NOW.astimezone(batch.BEIJING)
+    s = dict(ledger(folder), pool_failures=1, empty_attempt_commit="c"*40)
+    assert pipeline.uncollected_gap(folder, s, now)
+    for patch in ({"pool_failures":3}, {"attempts":2}, {"pool_failures":True}, {"phase":"accepted"},
+                  {"handoff":{}}, {"pool_predecessors":["d"*40]}, {"completed_attempt":1}):
+        assert not pipeline.uncollected_gap(folder, dict(s, **patch), now)
+    (folder/"worker-started.json").write_bytes(b"{}")
+    assert not pipeline.uncollected_gap(folder, s, now)
+
+
+def test_deferred_readiness_must_have_distinct_ordered_invocations(monkeypatch):
+    start = datetime.fromisoformat("2026-12-28T00:32:43Z")
+    def entry(n):
+        return dict(_UID="0", _COMM="python3", _SYSTEMD_UNIT="crawl-laptops.service",
+                    __REALTIME_TIMESTAMP=str(int((start.timestamp()+n*900)*1000000)),
+                    _SYSTEMD_INVOCATION_ID=str(n)*32, MESSAGE=f"gap pool unavailable before collection {n}")
+    events = [entry(1), entry(2)]
+    monkeypatch.setattr(pipeline.subprocess, "check_output",
+                        lambda *a, **k: b"\n".join(json.dumps(e).encode() for e in events))
+    assert pipeline.deferred_pool_proof(start, NOW, 2)
+    assert not pipeline.deferred_pool_proof(start, NOW, 1)
+    for bad in (dict(entry(2), _UID="1000"), dict(entry(2), _SYSTEMD_INVOCATION_ID="1"*32), entry(3)):
+        events[1] = bad
+        assert not pipeline.deferred_pool_proof(start, NOW, 2)
 
 
 def test_prestart_consumes_only_private_index(tmp_path, monkeypatch):

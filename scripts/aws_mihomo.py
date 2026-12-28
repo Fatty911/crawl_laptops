@@ -1,5 +1,6 @@
 """Prepare a fresh, private subscription provider before each collection."""
 
+from collections import Counter
 import contextlib
 import hashlib
 import json
@@ -32,6 +33,11 @@ def select_nodes(nodes, window=0):
     if len(ordered) < 2:
         raise ValueError("not enough distinct subscription nodes")
     groups = (len(ordered) + POOL_SIZE - 1) // POOL_SIZE
+    if window >= groups and groups > 1:
+        # A second pass with the same partitions can strand one healthy
+        # endpoint in each group. Cluster by transport on the next pass.
+        counts = Counter(node["type"] for node in ordered)
+        ordered.sort(key=lambda node: (-counts[node["type"]], node["type"]))
     start = (window % groups) * POOL_SIZE
     selected = ordered[start:start + POOL_SIZE]
     if len(selected) == 1:
