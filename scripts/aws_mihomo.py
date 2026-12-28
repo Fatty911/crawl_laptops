@@ -12,11 +12,16 @@ MIXED_PORT = 27890
 CONTROLLER = "127.0.0.1:29090"
 UNIT = "crawl-laptops-mihomo.service"
 PROVIDER = "crawler-nodes"
+WINDOW = Path("/var/lib/crawl-laptops/pool-window.json")
+POOL_SIZE = 48
 POOL = Path("/run/crawl-laptops-mihomo")
 TYPES = {"ss", "ssr", "trojan", "vmess", "vless", "hysteria", "hysteria2", "tuic", "anytls"}
 
 
-def select_nodes(nodes):
+def select_nodes(nodes, window=0):
+    """Rotate over distinct endpoints, retaining the original first selection."""
+    if type(window) is not int or window < 0:
+        raise ValueError("invalid pool window")
     distinct = {}
     for node in nodes:
         if (node.get("type") not in TYPES or not node.get("server") or not node.get("name")
@@ -26,7 +31,13 @@ def select_nodes(nodes):
     ordered = sorted(distinct.values(), key=lambda n: hashlib.sha256(str(n["name"]).encode()).digest())
     if len(ordered) < 2:
         raise ValueError("not enough distinct subscription nodes")
-    return [dict(n, name=f"route{i}") for i, n in enumerate(ordered[:48], 1)]
+    groups = (len(ordered) + POOL_SIZE - 1) // POOL_SIZE
+    start = (window % groups) * POOL_SIZE
+    selected = ordered[start:start + POOL_SIZE]
+    if len(selected) == 1:
+        # A single leftover endpoint cannot satisfy the two-live-route rule.
+        selected += ordered[:POOL_SIZE - 1]
+    return [dict(n, name=f"route{i}") for i, n in enumerate(selected, 1)]
 
 
 def config():
@@ -52,12 +63,13 @@ def main():
             urls, excluded = parse_proxy_secret(raw)
             if not urls or not all(u.startswith("https://") for u in urls):
                 raise ValueError("missing secure subscription")
-            nodes = select_nodes(parse_nodes(urls, excluded))
+            window = json.loads(WINDOW.read_bytes()) if WINDOW.exists() else 0
+            nodes = select_nodes(parse_nodes(urls, excluded), window)
         (POOL / "provider.yaml").write_text(json.dumps({"proxies": nodes}, ensure_ascii=False))
         (POOL / "config.yaml").write_text(json.dumps(config()))
     except Exception as error:
         raise SystemExit("subscription preparation failed: " + type(error).__name__) from None
-    print("private subscription routes", len(nodes))
+    print("private subscription routes", len(nodes), "window", window)
 
 
 if __name__ == "__main__":

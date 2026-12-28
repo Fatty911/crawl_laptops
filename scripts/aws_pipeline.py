@@ -18,7 +18,7 @@ from scripts.aws_batch import (ASSET, BEIJING, gap_slot, GAP_START, INCREMENT_ST
 from scripts import processor_routes as routes
 from scripts.relay_candidate import deliver
 from scripts.aws_collect import COLLECTION_SECONDS, PROBE, ProxyError, check_live
-from scripts.aws_mihomo import UNIT
+from scripts.aws_mihomo import UNIT, WINDOW
 from scripts.publish_github_release import GitHub
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,25 +50,56 @@ def freeze_peer_targets(directory):
     return sha
 
 
+class PoolNotReady(ProxyError):
+    """Only the readiness loop, before starting any collector, may raise this."""
+
+
+def start_pool(directory, cache, gap):
+    # ExecStartPre reads one non-secret integer while the controller holds
+    # STATE/lock. Replace any interrupted launch hint, including for increments.
+    hint = cache.parent / WINDOW.name
+    ledger = directory / "state.json"
+    state = json.loads(ledger.read_bytes()) if gap and ledger.is_file() else {}
+    window = state.get("pool_failures", 0) + int("empty_attempt_commit" in state)
+    atomic(hint, window)
+    try:
+        subprocess.run(["systemctl", "start", UNIT], timeout=750, check=True)
+    finally:
+        hint.unlink(missing_ok=True)
+
+
 def collect(directory, cache, *, gap=False):
     if not gap and cache.exists():
         try:
             freeze_peer_targets(directory)
         except (ValueError, OSError, subprocess.SubprocessError, KeyError):
             print("planning baseline unavailable, retaining accepted source hints")
-    subprocess.run(["systemctl", "start", UNIT], timeout=750, check=True)
     try:
+        try:
+            start_pool(directory, cache, gap)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise PoolNotReady("subscription preparation failed before worker start") from exc
         for _ in range(30):
             try:
-                check_live()
+                healthy = check_live()
+                print("verified subscription routes", healthy, flush=True)
                 break
             except (ProxyError, requests.RequestException):
                 time.sleep(2)
         else:
-            raise ProxyError("fresh Mihomo pool did not become healthy")
+            raise PoolNotReady("fresh Mihomo pool did not become healthy")
+        if gap:
+            # A crash from here onwards must not look like a preflight failure.
+            atomic(directory / "worker-started.json", {"started": datetime.now(timezone.utc).isoformat()})
         isolated_worker(directory, cache, *([directory.name] if gap else []))
     finally:
-        subprocess.run(["systemctl", "stop", UNIT], timeout=45, check=True)
+        original = sys.exc_info()[1]
+        try:
+            subprocess.run(["systemctl", "stop", UNIT], timeout=45, check=True)
+        except (OSError, subprocess.SubprocessError) as cleanup:
+            if original is not None:
+                raise original from cleanup
+            raise
 
 
 def isolated_worker(directory, cache, *gap_day):
@@ -255,6 +286,66 @@ def hosted_delivery(folder, state, save):
     return "pending"
 
 
+def empty_gap_plan(folder):
+    """Only a plan may be present. Even an unfinished write blocks recovery."""
+    names = {"state.json", "peer-targets.json", "target-digest.json"}
+    return (not folder.is_symlink() and {p.name for p in folder.iterdir()} == names
+            and all((folder / name).is_file() and not (folder / name).is_symlink() for name in names))
+
+
+def previous_pool_failure(started):
+    """Older controllers lacked a start marker. Require a matching failed systemd run."""
+    unit = "crawl-laptops.service"
+    stamp = int(started.timestamp())
+    fields = ("MESSAGE,INVOCATION_ID,UNIT,JOB_TYPE,JOB_RESULT,_SYSTEMD_INVOCATION_ID,"
+              "_UID,_PID,_COMM,_SYSTEMD_UNIT")
+    data = subprocess.check_output([
+        "journalctl", "--no-pager", "-o", "json", "-n", "160", "-u", unit, "--output-fields=" + fields,
+        "--since", f"@{stamp - 30}", "--until", f"@{stamp + 900}"], timeout=10)
+    starts, failures, exits = set(), set(), set()
+    for record in map(json.loads, data.splitlines()):
+        if record.get("_UID") != "0":
+            continue
+        ts = int(record["__REALTIME_TIMESTAMP"]) / 1_000_000
+        if record.get("_PID") == "1" and record.get("UNIT") == unit and record.get("JOB_TYPE") == "start":
+            key = record.get("INVOCATION_ID")
+            if record.get("JOB_RESULT") == "failed" and ts >= started.timestamp():
+                exits.add(key)
+            elif not record.get("JOB_RESULT") and ts <= started.timestamp():
+                starts.add(key)
+        if (record.get("_SYSTEMD_UNIT") == unit and record.get("_COMM") == "python3"
+                and ts >= started.timestamp() and record.get("MESSAGE") ==
+                "scripts.aws_collect.ProxyError: fresh Mihomo pool did not become healthy"):
+            failures.add(record.get("_SYSTEMD_INVOCATION_ID"))
+    proof = starts & failures & exits
+    return len(proof) == 1 and bool(re.fullmatch("[a-f0-9]{32}", proof.pop() or ""))
+
+
+def uncollected_gap(folder, state, now):
+    """Allow a version change before the second try only if no data can be rebound."""
+    if (set(state) != {"commit", "period", "started", "attempts", "baseline_sha256"}
+            or state["attempts"] != 1 or not re.fullmatch("[a-f0-9]{40}", state["commit"])
+            or state["period"] != folder.name or folder.name != now.strftime("%Y%m%d")
+            or (now.hour, now.minute) > (15, 30) or not empty_gap_plan(folder)):
+        return False
+    started = datetime.fromisoformat(state["started"])
+    if not started.tzinfo or started > now:
+        return False
+    local = started.astimezone(BEIJING)
+    if (local.strftime("%Y%m%d") != folder.name
+            or not GAP_START <= (local.hour, local.minute) <= (15, 30)):
+        return False
+    # Recompute against the locally retained, verified Release. Never recreate
+    # a missing target file or use an unrelated, newer public snapshot.
+    _, assets = routes.load_baseline(folder.parent.parent / "baseline", offline=True)
+    raw = routes.members(assets[routes.SITE], routes.PUBLIC)["data/latest.json"]
+    sha = digest(raw)
+    return (sha == state["baseline_sha256"] == json.loads(assets[routes.MANIFEST])["latestSha256"]
+            and sha == freeze_peer_targets(folder)
+            and json.loads((folder / "peer-targets.json").read_bytes()) == json.loads(raw)["items"]
+            and previous_pool_failure(started))
+
+
 def tick(directory, now, commit, *, gap=False):
     local = now.astimezone(BEIJING)
     if not (GAP_START if gap else INCREMENT_START) <= (local.hour, local.minute) < (17, 0):
@@ -287,6 +378,9 @@ def tick(directory, now, commit, *, gap=False):
     # A frozen batch can only be reconciled against its original dispatch,
     # captured bytes and published Release, never rebound to a newer commit.
     reconcile = state.get("runs") and state["runs"][-1].get("failed") and path.exists()
+    if gap and state["commit"] != commit and not reconcile and uncollected_gap(folder, state, local):
+        state["empty_attempt_commit"] = state["commit"]
+        state["commit"] = commit
     if state["commit"] != commit and not reconcile:
         # An isolated source can be retried after a transport fix. Never relabel
         # already captured rows or replace a frozen/possibly dispatched batch.
@@ -323,7 +417,20 @@ def tick(directory, now, commit, *, gap=False):
                 if state.setdefault("baseline_sha256", baseline) != baseline:
                     raise ValueError("gap baseline changed between attempts")
                 save()
-                collect(folder, cache, gap=True)
+                try:
+                    collect(folder, cache, gap=True)
+                except PoolNotReady:
+                    # Never retry a started worker here. This exception is
+                    # specific to proxy readiness with no source files.
+                    if not empty_gap_plan(folder):
+                        raise
+                    state["pool_failures"] = state.get("pool_failures", 0) + 1
+                    print("gap pool unavailable before collection", state["pool_failures"], flush=True)
+                    state["attempts"] -= 1
+                    if state["pool_failures"] >= 3:
+                        return finish("quarantined")
+                    save()
+                    return "retry"
             else:
                 collect(folder, cache)
             state["completed_attempt"] = state["attempts"]
