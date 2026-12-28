@@ -948,7 +948,7 @@ def merge_records(
     return accepted, rejected
 
 
-def revalidate_payload(payload):
+def revalidate_payload(payload, *, verified_batch=None):
     """Migrate old, derived admissions without losing the original source snapshot."""
     if payload.get("count", len(payload["items"])) != len(payload["items"]):
         raise ValueError("baseline count mismatch")
@@ -975,6 +975,13 @@ def revalidate_payload(payload):
             "examined": len(payload["items"]), "eligible": len(kept), "quarantined": len(rejected)}}
         if "gap" in current["pipeline"]:
             current["pipeline"]["previous_gap"] = current["pipeline"].pop("gap")
+    if (current.get("aws") or {}).get("kind") == "gap":
+        # Late import: the gap matcher itself uses the SKU functions above.
+        if __package__:
+            from .gap_evidence import correct_reviewed_owner
+        else:
+            from gap_evidence import correct_reviewed_owner
+        correct_reviewed_owner(current, verified_batch)
     return current, rejected
 
 

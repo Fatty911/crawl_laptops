@@ -1,0 +1,43 @@
+{
+  "origin": {
+    "sha256": "c4aa2b9c3ca9bcdb0d8af2620cca12ce1716e14c2f9491cee82b142b1fbf48b2",
+    "period": "20261228",
+    "producer": "b82f60d16a273c81906d88e38f41b1b427577485"
+  },
+  "previous": {
+    "source_url": "https://detail.zol.com.cn/notebook/index2167076.shtml",
+    "title": "华硕天选7 Pro Max(锐龙9 9955HX/16GB/1TB/RTX5060/日蚀灰)"
+  },
+  "target": {
+    "source_url": "https://detail.zol.com.cn/notebook/index2167077.shtml",
+    "title": "华硕天选7 Pro Max(锐龙9 9955HX/32GB/1TB/RTX5060/日蚀灰)"
+  },
+  "observed": {
+    "title": "华硕天选7 Pro Max(R9-9955HX/32GB/1TB/RTX5060/2.5K/300Hz)",
+    "source_url": "https://product.pconline.com.cn/notebook/asus/2891691.html",
+    "source_product_id": "2891691",
+    "spec_url": "https://product.pconline.com.cn/notebook/asus/2891691_detail.html",
+    "source": "PConline",
+    "atomic_source_names": [
+      "PConline"
+    ],
+    "gap_target": true,
+    "brand": "华硕",
+    "cpu": "Ryzen 9 9955HX",
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "dedicated_gpu": true,
+    "screen_size": 18.0,
+    "refresh_rate": 300.0,
+    "resolution": "2560×1600",
+    "memory_gb": 32,
+    "storage_gb": 1024,
+    "fetched_at": "2026-12-28T03:32:17.806317+00:00",
+    "evidence": {
+      "pc_model": "天选7 Pro Max(R9-9955HX/32GB/1TB/RTX5060/2.5K/300Hz)",
+      "cpu": "AMD Ryzen 9 9955HX",
+      "gpu": "显卡类型: 独立显卡；显卡芯片: NVIDIA GeForce RTX 5060",
+      "memory_gb": "32GB",
+      "storage_gb": "1TB SSD"
+    }
+  }
+}

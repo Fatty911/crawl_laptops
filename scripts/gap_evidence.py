@@ -3,13 +3,25 @@
 from collections import Counter, defaultdict
 import re
 from urllib.parse import urlsplit
+from copy import deepcopy
+from datetime import datetime
+import json
+from pathlib import Path
 
-from scripts.aws_batch import series_members, valid_link
-from scripts.pc_series import valid_proof
-from scripts.catalog_evidence import exact_variant, gpu_model
-from scripts.catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
-from scripts.crawler_utils import normalize_resolution, parse_capacity_gb
-from scripts.merge_data import build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
+if __package__:
+    from .aws_batch import ENCODING, digest, series_members, valid_link
+    from .pc_series import valid_proof
+    from .catalog_evidence import exact_variant, gpu_model
+    from .catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
+    from .crawler_utils import normalize_resolution, parse_capacity_gb
+    from .merge_data import build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
+else:
+    from aws_batch import ENCODING, digest, series_members, valid_link
+    from pc_series import valid_proof
+    from catalog_evidence import exact_variant, gpu_model
+    from catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
+    from crawler_utils import normalize_resolution, parse_capacity_gb
+    from merge_data import build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
 
 
 def native_detail(source, row):
@@ -225,6 +237,105 @@ def _rebuildable(item, row):
     gpu = gpu_model(row.get("gpu"), integrated=True)
     return (bool(gpu) and isinstance(detail, str) and detail.strip() != row["title"].strip()
             and gpu == gpu_model(detail, integrated=True) == gpu_model(item.get("gpu"), integrated=True))
+
+
+def _includes_fields(record, fields):
+    return all(key in record and record[key] == value for key, value in fields.items())
+
+
+def correct_reviewed_owner(payload, raw_batch=None):
+    """Reconcile one reviewed bare legacy link. Never borrow its old rank or offer."""
+    source = "PConline"
+    proof = json.loads((Path(__file__).resolve().parents[1] / "config/pconline_ownership.json").read_bytes())
+    origin = payload.get("aws") or {}
+    if origin.get("kind") != "gap" or not _includes_fields(origin, proof["origin"]):
+        return False
+    row = proof["observed"]
+    url, ev = row["source_url"], row["evidence"]
+    if (not native_detail(source, row) or not _title_agrees(row, complete=True)
+            or not ev.get("pc_model") or not row["title"].endswith(ev["pc_model"])
+            or not gpu_model(ev.get("gpu")) or gpu_model(ev["gpu"]) != gpu_model(row["gpu"])
+            or canonical_cpu_identity({"cpu": ev["cpu"]}) != canonical_cpu_identity(row)
+            or any(parse_capacity_gb(ev[k]) != row[k] for k in ("memory_gb", "storage_gb"))
+            or any(k in row for k in ("source_rank", "price", "price_url", *KEYBOARD))):
+        raise ValueError("invalid reviewed ownership observation")
+
+    items = payload["items"]
+    owners = [i for i in items if i.get("source_urls", {}).get(source) == url]
+    candidates = [i for i in items if exact_variant(row, i)]
+    if len(owners) != 1 or len(candidates) != 1:
+        return False
+    owner, target = owners[0], candidates[0]
+    for item, key in ((owner, "previous"), (target, "target")):
+        if (not _includes_fields(item, proof[key])
+                or item.get("source_urls", {}).get("ZOL") != item["source_url"]
+                or item.get("configuration_ambiguous") or item.get("gpu_conflict")
+                or not _title_agrees(item, complete=True) or not item.get("memory_gb")
+                or any(not row.get(k) or item.get(k) != row[k] for k in
+                       ("storage_gb", "screen_size", "resolution", "refresh_rate"))
+                or gpu_model(item.get("gpu")) != gpu_model(row["gpu"])
+                or build_identity_key(item) != build_identity_key(row)):
+            return False
+    if (owner is target or owner["memory_gb"] == row["memory_gb"]
+            or not same_configuration(row, target)
+            or set(owner["source_urls"]) != {source, "ZOL"} or set(target["source_urls"]) != {"ZOL"}
+            or set(owner["atomic_source_names"]) != {source, "ZOL"}
+            or set(target["atomic_source_names"]) != {"ZOL"}):
+        return False
+    old_ranks = owner.get("source_ranks", {})
+    if (old_ranks.get(source) not in (None, old_ranks.get("ZOL"))
+            or source in target.get("source_ranks", {})):
+        return False
+    for item in (owner, target):
+        # Reject any independent PC report, offer, title, or unresolved reference.
+        rest = {k: v for k, v in item.items() if k not in
+                ("source", "source_urls", "source_ranks", "atomic_source_names")}
+        if re.search(r"pconline", json.dumps(rest), re.I):
+            return False
+
+    # Only the hosted reprocessing path has the immutable batch. Require the
+    # same measurements again before using an actual native price or ranking.
+    if raw_batch is not None:
+        matches = [r for r in raw_batch["sources"].get(source, []) if r.get("source_url") == url]
+        if (digest(json.dumps(raw_batch, **ENCODING).encode()) != origin["sha256"]
+                or raw_batch.get("period") != origin["period"] or raw_batch.get("commit") != origin["producer"]
+                or raw_batch.get("kind") != "gap" or len(matches) != 1
+                or not native_detail(source, matches[0])
+                or not _includes_fields(matches[0], {k:v for k,v in row.items() if k != "evidence"})
+                or not _includes_fields(matches[0]["evidence"], ev)):
+            raise ValueError("reviewed listing differs from sealed observation")
+        index = {build_identity_key(target): [target]}
+        if any(candidate is not matches[0] and native_detail(source, candidate)
+               and _matching_items(candidate, index)[1] for candidate in raw_batch["sources"][source]):
+            raise ValueError("competing native listings for the reviewed configuration")
+        observed = matches[0]
+        if not same_configuration(observed, target):
+            raise ValueError("conflicting native detail in the sealed batch")
+        if (observed.get("price") and (observed.get("price_url") != row["spec_url"]
+                or not 0 <= (datetime.fromisoformat(row["fetched_at"]) -
+                             datetime.fromisoformat(observed["price_checked_at"])).total_seconds() < 60)):
+            raise ValueError("price not bound to the checked detail")
+        row = dict(row, **{k: observed[k] for k in ("source_rank", "price", "price_url", "price_checked_at")
+                           if k in observed})
+
+    left, right = deepcopy(owner), deepcopy(target)
+    del left["source_urls"][source]
+    left.get("source_ranks", {}).pop(source, None)
+    left.update(source="ZOL", source_count=1, atomic_source_names=["ZOL"],
+                source_rank=left.get("source_ranks", {}).get("ZOL"))
+    # Reuse ordinary uniqueness and hardware checks on a private copy. The
+    # original gap statistics and admission fields remain untouched.
+    draft = dict(items=[left, right], sources=["ZOL"])
+    stats = attach_links(draft, dict(period=origin["period"], sources={source:[row]}))
+    if stats["added_links"] != {source:1} or right["source_urls"].get(source) != url:
+        return False
+    right["source_rank"] = min(right.get("source_ranks", {}).values(), default=None)
+    owner.update(left)
+    target.update(right)
+    payload["pipeline"] = {**payload.get("pipeline", {}), "pc_ownership_correction": {
+        "previous": owner["source_url"], "target": target["source_url"], "url": url,
+        "checked_at": row["fetched_at"], "batch_sha256": origin["sha256"]}}
+    return True
 
 
 def _diagnostics():

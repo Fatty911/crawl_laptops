@@ -15,6 +15,7 @@ from scripts.aws_batch import ASSET, HOSTS, MAX_BYTES, REPO, check_batch, check_
 from scripts.download_verified_release import download_assets, select_release
 from scripts.catalog_evidence import apply_listing_facts
 from scripts.gap_evidence import attach_links
+from scripts.hosted_processor import PUBLIC
 from scripts.merge_data import revalidate_payload
 from scripts.publish_github_release import GitHub
 
@@ -118,6 +119,41 @@ def process_gap(batch, origin, directory, frontend, prior):
     stage(batch, origin, output, frontend, prior.get("zolCheckpoint"))
 
 
+def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag):
+    """Use the verified AWS observation for a reviewed correction without advancing the crawl."""
+    payload = json.loads(BASE.read_bytes())
+    if (origin != payload.get("aws") or origin != prior.get("aws")
+            or digest(BASE.read_bytes()) != prior.get("latestSha256")):
+        raise ValueError("listing refresh baseline mismatch")
+    checked, quarantine = revalidate_payload(payload, verified_batch=batch)
+    if quarantine:
+        raise ValueError("listing correction cannot remove published configurations")
+    checked["generated_at"] = datetime.now(timezone.utc).isoformat()
+    checked["pipeline"]["reprocessed_from"] = baseline_tag
+    source = directory / "reprocessed.json"
+    source.write_text(json.dumps(checked, ensure_ascii=False), encoding="utf-8")
+    stage(batch, origin, source, frontend, prior.get("zolCheckpoint"))
+    latest = DOCS / "data/latest.json"
+    run("verify_publish_superset", "--baseline", BASE, "--candidate", latest)
+    run("audit_pages_payload", "--payload", latest, "--baseline", BASE)
+    # The repository docs folder also contains review notes. Only ship the
+    # same public inventory used by the normal hosted processing path.
+    manifest = DOCS / "data/manifest.json"
+    metadata = json.loads(manifest.read_bytes())
+    metadata["assetHashes"] = {name: digest((DOCS / name).read_bytes())
+                               for name in sorted(PUBLIC) if name != "data/manifest.json"}
+    if metadata["assetHashes"]["data/latest.json"] != metadata["latestSha256"]:
+        raise ValueError("listing refresh hash mismatch")
+    manifest.write_bytes((json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+    public = directory / "public"
+    (public / "data").mkdir(parents=True)
+    for name in PUBLIC:
+        if (DOCS / name).is_symlink() or not (DOCS / name).resolve().is_relative_to(DOCS.resolve()):
+            raise ValueError("unsafe public file")
+        shutil.copyfile(DOCS / name, public / name)
+    return public
+
+
 def main():
     token = os.getenv("GITHUB_PAT") or os.getenv("GH_TOKEN") or os.environ["GITHUB_TOKEN"]
     api = GitHub(REPO, token)
@@ -132,6 +168,7 @@ def main():
         replay = origin == previous and baseline_tag == output_tag
         frontend = max(api.request("GET", "/commits?per_page=1&path=docs/" + filename)[0]
                        ["commit"]["committer"]["date"] for filename in ("index.html", "app.js", "style.css"))
+        site = DOCS
         refresh = os.getenv("AWS_REFRESH_TAG")
         if refresh:
             if refresh != baseline_tag or previous != origin or digest(BASE.read_bytes()) != prior["latestSha256"]:
@@ -140,11 +177,9 @@ def main():
             replay = False
             # stage() revalidates the original snapshot and audits the refreshed data.
             if os.getenv("REPROCESS_LISTINGS") == "true":
-                payload = json.loads(BASE.read_bytes())
-                payload["generated_at"] = datetime.now(timezone.utc).isoformat()
-                payload["pipeline"]["reprocessed_from"] = baseline_tag
-                BASE.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            stage(batch, origin, BASE, frontend, prior.get("zolCheckpoint"))
+                site = reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag)
+            else:
+                stage(batch, origin, BASE, frontend, prior.get("zolCheckpoint"))
         elif replay:
             # A mirror may have failed after the immutable primary release was published.
             shutil.copytree(PRIOR_SITE, DOCS, dirs_exist_ok=True)
@@ -161,7 +196,7 @@ def main():
             api.request("POST", "/actions/workflows/cnb-pages.yml/dispatches",
                         {"ref": "main", "inputs": {"release_tag": output_tag}})
         else:
-            run("publish_github_release", "--site-dir", DOCS, "--repo", REPO, "--tag", output_tag,
+            run("publish_github_release", "--site-dir", site, "--repo", REPO, "--tag", output_tag,
                 "--workflow", "cnb-pages.yml")
 
 
