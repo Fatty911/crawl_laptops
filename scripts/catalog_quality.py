@@ -6,9 +6,11 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 if __package__:
-    from .crawler_utils import ARC_BOARD, ARC_PROCESSOR, gpu_state, keyboard_states, specification_fields
+    from .evidence_checks import compare_reports, issue_kind, title_disagreements
+    from .crawler_utils import ARC_BOARD, ARC_PROCESSOR, ambiguous_capacity, gpu_state, keyboard_states, specification_fields
 else:
-    from crawler_utils import ARC_BOARD, ARC_PROCESSOR, gpu_state, keyboard_states, specification_fields
+    from evidence_checks import compare_reports, issue_kind, title_disagreements
+    from crawler_utils import ARC_BOARD, ARC_PROCESSOR, ambiguous_capacity, gpu_state, keyboard_states, specification_fields
 
 KEYBOARD = ("numeric_keypad", "keyboard_backlight")
 SUPPLEMENT = ("brightness", "hdr_brightness", "storage_protocol", "storage_slots", "screen_type",
@@ -139,14 +141,15 @@ def remember_value(item, field, value, source, url, stamp, raw=None):
     if value in (None, "", []):
         return False
     entry = dict(source=source, value=value, url=url, checked_at=stamp)
-    if raw and raw != value:
+    if raw and (raw != value or field in SUPPLEMENT):
         entry["raw"] = str(raw)[:500]
     facts = item.setdefault("field_evidence", {}).setdefault(field, [])
     for index, old in enumerate(facts):
         if (old["source"], old.get("url")) == (source, url):
             if field == "gpu" and old.get("raw") != entry.get("raw"):
                 continue
-            if field in (*KEYBOARD, "dedicated_gpu", "gpu") and old["value"] != value:
+            if old["value"] != value and (field in (*KEYBOARD, "dedicated_gpu", "gpu")
+                    or time_key(stamp) and time_key(stamp) == time_key(old.get("checked_at"))):
                 continue
             if time_key(old.get("checked_at")) >= time_key(stamp):
                 return False
@@ -230,15 +233,76 @@ def comparable(key, value):
     return re.sub(r"[\s-]", "", text)
 
 
+def _gpu_kind(reports, direct):
+    # Two source badges do not locate the disagreement: compare each
+    # provider's own readings first, excluding pooled legacy evidence.
+    models, flags = {}, {}
+    for entry in reports.get("gpu", []):
+        source = direct(entry)
+        if source:
+            group = models.setdefault(source, set())
+            group.update(gpu_models(entry.get("value")))
+            group.update(gpu_models(entry.get("raw")))
+    for entry in reports.get("dedicated_gpu", []):
+        source = direct(entry)
+        if source:
+            value = entry.get("value")
+            if value in ("conflict", "optional"):
+                return "within_source"
+            flag = coerce_bool(value)
+            if flag is not None:
+                flags.setdefault(source, set()).add(flag)
+    if any(map(conflicting_models, models.values())) or any(len(v) > 1 for v in flags.values()):
+        return "within_source"
+    if conflicting_models(set().union(*models.values())) or len(set().union(*flags.values())) > 1:
+        return "cross_source"
+    entries = [*reports.get("gpu", []), *reports.get("dedicated_gpu", [])]
+    return "historical" if any(e.get("source") == "历史合并记录" for e in entries) else "uncertain"
+
+
 def resolve_reports(item):
     reports = item.get("field_evidence", {})
-    conflicts = {}
+    conflicts, kinds, notes = {}, {}, {}
+
+    def direct(entry):
+        source = entry.get("source")
+        url = entry.get("url")
+        if (source and source == owner(url) and time_key(entry.get("checked_at"))
+                and item.get("source_urls", {}).get(source) == url):
+            return source
+        return None
+
     if item.get("configuration_ambiguous"):
         conflicts["configuration"] = "多种硬件配置均可能匹配，仅保留本商品的证据"
-    for key in (*SUPPLEMENT, *KEYBOARD):
-        values = {str(e["value"]) for e in reports.get(key, [])}
-        if len(values) > 1 and key != "ports":
-            conflicts[key] = "来源读数不同，保留各项原始记录"
+        kinds["configuration"] = "uncertain"
+    for key in (*SUPPLEMENT, *KEYBOARD, *IDENTIFIERS):
+        if key in ("ports", "gpu", "dedicated_gpu") or len(reports.get(key, [])) < 2:
+            continue
+        kind, note = compare_reports(key, reports[key], direct)
+        if note:
+            notes[key] = note
+        if kind:
+            kinds[key] = kind
+            conflicts[key] = {
+                "cross_source": "不同商品来源的参数读数不一致",
+                "within_source": "同一商品来源的参数读数不一致",
+                "historical": "历史合并值与其他读数不一致，需重查原始参数",
+                "uncertain": "读数不一致，来源归属待核",
+            }[kind]
+    for key in ("memory_gb", "storage_gb"):
+        if any(ambiguous_capacity(e.get("raw")) for e in reports.get(key,[])):
+            notes[key] = "字段包含容量范围或上限，不参与多源互证"
+            conflicts.setdefault(key,notes[key])
+            kinds.setdefault(key,"uncertain")
+    for key, reason in title_disagreements(item).items():
+        entries = reports.get(key, [])
+        if key in conflicts:
+            notes[key] = reason
+            continue
+        conflicts[key] = reason
+        kinds[key] = issue_kind([e for e in entries if e.get("url") == item.get("source_url")], direct)
+        if not (item.get("evidence") or {}).get(key):
+            notes[key] = "参数原文不完整，需重查该商品详情"
     for field in KEYBOARD:
         status = keyboard_status(item, field)
         if status in {"conflict", "optional"}:
@@ -272,7 +336,19 @@ def resolve_reports(item):
         item.update(dedicated_gpu=None, gpu_type="unknown")
     item["dedicated_gpu_state"] = state
     item["gpu_conflict"] = state == "conflict"
+    if "dedicated_gpu" in conflicts:
+        kind = _gpu_kind(reports, direct)
+        kinds["dedicated_gpu"] = kind
+        if "gpu" in conflicts:
+            kinds["gpu"] = kind
+        if kind == "historical":
+            notes["gpu"] = "历史合并证据可能混入同系列配置，需重查各商品详情"
+    for key in conflicts:
+        if key not in kinds:
+            kinds[key] = issue_kind(reports.get(key, []), direct)
     item["conflicts"] = conflicts
+    item["conflict_kinds"] = kinds
+    item["comparison_notes"] = notes
     # Two badges do not prove agreement. Require two independent listings
     # that each observed the same four identifying components.
     verified = set(item.get("atomic_source_names", []))
@@ -283,6 +359,7 @@ def resolve_reports(item):
         verified &= {e["source"] for e in reports.get(key, [])
                      if owner(e.get("url")) == e["source"]
                      and item.get("source_urls", {}).get(e["source"]) == e["url"]
+                     and (key not in ("memory_gb", "storage_gb") or not ambiguous_capacity(e.get("raw")))
                      and comparable(key, e["value"]) == comparable(key, item.get(key))}
     item["multi_verified"] = len(verified) > 1 and not conflicts
 

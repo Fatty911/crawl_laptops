@@ -10,6 +10,7 @@ from pathlib import Path
 
 if __package__:
     from .aws_batch import ENCODING, digest, series_members, valid_link
+    from .evidence_checks import cpu_edition_conflict, title_disagreements, title_capacities
     from .pc_series import valid_proof
     from .catalog_evidence import exact_variant, gpu_model
     from .catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
@@ -17,6 +18,7 @@ if __package__:
     from .merge_data import build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
 else:
     from aws_batch import ENCODING, digest, series_members, valid_link
+    from evidence_checks import cpu_edition_conflict, title_disagreements, title_capacities
     from pc_series import valid_proof
     from catalog_evidence import exact_variant, gpu_model
     from catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
@@ -58,29 +60,31 @@ def native_detail(source, row):
 def _title_agrees(row, *, complete=False):
     """Use a native title only to check, never to replace, the detail readings."""
     title = row.get("title") or ""
-    cpu = canonical_cpu_identity({"cpu": row.get("cpu")})
-    model = re.sub(r"(?<![A-Za-z0-9])U([3579])(?=[ -]*\d{3}H)", r"Ultra\1", title, flags=re.I)
-    title_cpu = canonical_cpu_identity({"title": model})
+
+    def cpu_text(value):
+        text = re.sub(r"(?<![A-Za-z0-9])U([3579])(?=[ -]*\d{3}H)", r"Ultra\1", str(value or ""), flags=re.I)
+        return re.sub(r"(Ultra\s*[3579])\s+Processor\s+(?=\d{3}H)", r"\1 ", text, flags=re.I)
+
+    cpu = canonical_cpu_identity({"cpu": cpu_text(row.get("cpu"))})
+    title_cpu = canonical_cpu_identity({"title": cpu_text(title)})
     raw = (row.get("evidence") or {}).get("cpu")
-    observed_cpu = canonical_cpu_identity({"cpu": raw}) if raw and raw != title else ""
-    if not cpu or (title_cpu and title_cpu != cpu) or (observed_cpu and observed_cpu != cpu):
+    observed_cpu = canonical_cpu_identity({"cpu": cpu_text(raw)}) if raw and raw != title else ""
+    # Older parsers omitted the tier. Recover it only from an explicit
+    # parameter reading with the exact same part and power suffix.
+    if (re.fullmatch(r"\d{4,5}h[xks]?", cpu) and observed_cpu.endswith("-" + cpu)
+            and re.fullmatch(r"(?:intel-i|amd-r)[3579]-\d{4,5}h[xks]?", observed_cpu)):
+        cpu = observed_cpu
+    if (not cpu or (title_cpu and title_cpu != cpu) or (observed_cpu and observed_cpu != cpu)
+            or title_disagreements(row)):
         return False
-    capacities = [int(n) * (1024 if unit.lower() == "tb" else 1)
-                  for n, unit in re.findall(r"(?<![\d.])(\d{1,5})\s*(TB|GB)(?![a-z])", title, re.I)]
-    if len(capacities) == 2 and capacities != [row.get("memory_gb"), row.get("storage_gb")]:
+    capacities = title_capacities(title)
+    if capacities and capacities != (row.get("memory_gb"), row.get("storage_gb")):
         return False
-    for key, pattern in (("refresh_rate", r"(\d{1,4})\s*Hz"),
-                         ("screen_size", r"(\d{1,2}(?:\.\d+)?)\s*(?:英?寸|吋)")):
-        if row.get(key) and any(float(n) != row[key] for n in re.findall(pattern, title, re.I)):
-            return False
-    for pixels in re.findall(r"\d{3,5}\s*[xX×*]\s*\d{3,5}", title):
-        if row.get("resolution") and normalize_resolution(pixels) != normalize_resolution(row["resolution"]):
-            return False
     if not complete:
         return True
     family = canonical_model_family({"title": title, "source": "PConline", "brand": row.get("brand")})
     return (bool(family) and family == canonical_model_family(row)
-            and cpu == title_cpu and len(capacities) == 2
+            and cpu == title_cpu and capacities is not None
             and (not row.get("dedicated_gpu") or gpu_model(title) == gpu_model(row.get("gpu"))))
 
 
@@ -167,6 +171,7 @@ def same_configuration(row, item):
     if "series_proof" in row and not _series_agrees(row, item):
         return False
     if (item.get("configuration_ambiguous") or row.get("configuration_ambiguous")
+            or cpu_edition_conflict(row, item)
             or any(source_gpu_state(record) in {"conflict", "optional"} for record in (row, item))
             or not compatible_sku(row, item)):
         return False

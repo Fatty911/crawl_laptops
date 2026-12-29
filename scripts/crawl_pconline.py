@@ -12,6 +12,8 @@ from typing import Any
 
 try:
     from scripts.crawler_utils import (
+        title_capacities,
+        parse_weight_kg,
         absolute_url, clean_text, clean_catalog_text, get_html, gpu_fields, infer_brand,
         make_session, parse_battery_wh, parse_capacity_gb,
         parse_cpu_fields, parse_number, parse_price, text_from_spec, utc_now,
@@ -21,6 +23,8 @@ try:
     from scripts.merge_data import classify_cpu_voltage, extract_cpu_model
 except ModuleNotFoundError:
     from crawler_utils import (
+        title_capacities,
+        parse_weight_kg,
         absolute_url, clean_text, clean_catalog_text, get_html, gpu_fields, infer_brand,
         make_session, parse_battery_wh, parse_capacity_gb,
         parse_cpu_fields, parse_number, parse_price, text_from_spec, utc_now,
@@ -293,8 +297,7 @@ def title_fields(title: str) -> dict[str, Any]:
     gpu = clean_text(gpu_match.group(1)) if gpu_match else ""
     gpu_type, dedicated_gpu = gpu_fields("", title)
     screen = re.search(r"(\d{2}(?:\.\d+)?)\s*(?:英寸|吋|寸)", title)
-    memory = re.search(r"(\d{1,3})\s*GB(?=[/+\s)]|$)", title, re.I)
-    storage = re.findall(r"(\d+(?:\.\d+)?)\s*(TB|GB)(?=[/+\s)]|$)", title, re.I)
+    capacities = title_capacities(title) or (None, None)
     return {
         "cpu": cpu, "cpu_brand": cpu_brand, "cpu_family": cpu_family,
         "cpu_voltage_type": classify_cpu_voltage(cpu),
@@ -302,8 +305,8 @@ def title_fields(title: str) -> dict[str, Any]:
         "gpu": gpu, "gpu_type": gpu_type, "dedicated_gpu": dedicated_gpu,
         "screen_size": float(screen.group(1)) if screen else None,
         "resolution": "", "refresh_rate": None,
-        "memory_gb": int(memory.group(1)) if memory else None,
-        "storage_gb": max(int(float(n) * (1024 if u.upper() == "TB" else 1)) for n, u in storage) if storage else None,
+        "memory_gb": capacities[0],
+        "storage_gb": capacities[1],
         "battery_wh": None, "weight_kg": None, "ports": [],
         "evidence": {"numeric_keypad": "", "keyboard_backlight": "",
                      "cpu": title, "gpu": gpu or title, "product_form": ""},
@@ -345,6 +348,8 @@ def apply_detail_specs(item, specs):
     cpu_raw = text_from_spec(specs, "CPU型号", "处理器型号", "处理器", "CPU") or item["title"]
     cpu = extract_cpu_model(re.sub(r"(?i)^AMD(?=锐龙)", "AMD ", cpu_raw))
     cpu_brand, cpu_family = parse_cpu_fields(cpu_raw)
+    memory = text_from_spec(specs, "内存容量")
+    storage = text_from_spec(specs, "硬盘容量", "存储容量")
     gpu = text_from_spec(specs, "显卡芯片", "显卡型号") or item["gpu"]
     product_form = clean_text("；".join(v for k, v in specs.items() if k in {"产品类型", "产品定位", "产品特点", "包装清单"}))
     item.update(
@@ -355,15 +360,15 @@ def apply_detail_specs(item, specs):
             "screen_size": parse_number(text_from_spec(specs, "屏幕尺寸")) or item["screen_size"],
             "resolution": text_from_spec(specs, "屏幕分辨率", "分辨率") or item["resolution"],
             "refresh_rate": parse_number(text_from_spec(specs, "屏幕刷新率", "刷新率")) or item["refresh_rate"],
-            "memory_gb": parse_capacity_gb(text_from_spec(specs, "内存容量")) or item["memory_gb"],
-            "storage_gb": parse_capacity_gb(text_from_spec(specs, "硬盘容量", "存储容量")) or item["storage_gb"],
+            "memory_gb": parse_capacity_gb(memory) if memory else item["memory_gb"],
+            "storage_gb": parse_capacity_gb(storage) if storage else item["storage_gb"],
             "battery_wh": parse_battery_wh(text_from_spec(specs, "电池容量", "电池类型")) or item["battery_wh"],
             "storage_protocol": extract_storage_protocol(
                 text_from_spec(specs, "硬盘接口", "硬盘描述", "硬盘类型")
             ) or item.get("storage_protocol"),
             "screen_type": text_from_spec(specs, "屏幕类型", "面板类型") or item.get("screen_type"),
-            "color_gamut": text_from_spec(specs, "色域", "DCI-P3色域") or item.get("color_gamut"),
-            "weight_kg": parse_number(text_from_spec(specs, "笔记本重量", "产品重量", "重量")) or item["weight_kg"],
+            "color_gamut": text_from_spec(specs, "色域", "DCI-P3色域", "屏幕色域", "sRGB色域", "NTSC色域") or item.get("color_gamut"),
+            "weight_kg": parse_weight_kg(text_from_spec(specs, "笔记本重量", "产品重量", "重量")),
             "product_form": product_form,
             "evidence": {
                 "cpu": cpu_raw,

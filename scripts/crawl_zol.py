@@ -14,6 +14,7 @@ from typing import Any
 
 try:
     from scripts.crawler_utils import (
+        title_capacities,
         absolute_url,
         clean_text,
         get_html,
@@ -22,6 +23,7 @@ try:
         keyboard_flags,
         make_session,
         parse_battery_wh,
+        parse_weight_kg,
         parse_capacity_gb,
         parse_cpu_fields,
         parse_number,
@@ -35,6 +37,7 @@ try:
     from scripts.merge_data import classify_cpu_voltage, extract_cpu_model
 except ModuleNotFoundError:
     from crawler_utils import (
+        title_capacities,
         absolute_url,
         clean_text,
         get_html,
@@ -43,6 +46,7 @@ except ModuleNotFoundError:
         keyboard_flags,
         make_session,
         parse_battery_wh,
+        parse_weight_kg,
         parse_capacity_gb,
         parse_cpu_fields,
         parse_number,
@@ -168,10 +172,7 @@ def title_spec_fields(title: str) -> dict[str, Any]:
     gpu = clean_text(gpu_match.group(1)) if gpu_match else ""
     gpu_type, dedicated_gpu = gpu_fields("", title)
     screen_match = re.search(r"(\d{2}(?:\.\d+)?)\s*(?:英寸|吋|寸)", title)
-    memory_match = re.search(r"(\d{1,3})\s*GB(?=[/+\s)]|$)", title, re.I)
-    capacity_matches = re.findall(
-        r"(\d+(?:\.\d+)?)\s*(TB|GB)(?=[/+\s)]|$)", title, re.I
-    )
+    capacities = title_capacities(title) or (None, None)
     numeric_keypad, keyboard_backlight = keyboard_flags(title)
     return {
         "cpu": cpu,
@@ -186,15 +187,8 @@ def title_spec_fields(title: str) -> dict[str, Any]:
         "screen_size": float(screen_match.group(1)) if screen_match else None,
         "resolution": "",
         "refresh_rate": None,
-        "memory_gb": int(memory_match.group(1)) if memory_match else None,
-        "storage_gb": (
-            max(
-                int(float(number) * (1024 if unit.upper() == "TB" else 1))
-                for number, unit in capacity_matches
-            )
-            if capacity_matches
-            else None
-        ),
+        "memory_gb": capacities[0],
+        "storage_gb": capacities[1],
         "battery_wh": None,
         "weight_kg": None,
         "ports": [],
@@ -264,8 +258,8 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
                 parse_number(text_from_spec(specs, "屏幕刷新率", "刷新率"))
                 or item["refresh_rate"]
             ),
-            "memory_gb": parse_capacity_gb(memory) or item["memory_gb"],
-            "storage_gb": parse_capacity_gb(storage) or item["storage_gb"],
+            "memory_gb": parse_capacity_gb(memory) if memory else item["memory_gb"],
+            "storage_gb": parse_capacity_gb(storage) if storage else item["storage_gb"],
             "battery_wh": parse_battery_wh(battery) or item["battery_wh"],
             "storage_protocol": (
                 extract_storage_protocol(text_from_spec(specs, "硬盘描述", "硬盘接口类型", "硬盘类型"))
@@ -275,9 +269,9 @@ def enrich_item(session: Any, item: dict[str, Any], delay: float) -> dict[str, A
                 text_from_spec(specs, "屏幕类型", "面板类型") or item.get("screen_type")
             ),
             "color_gamut": (
-                text_from_spec(specs, "DCI-P3色域", "色域") or item.get("color_gamut")
+                text_from_spec(specs, "DCI-P3色域", "色域", "屏幕色域", "sRGB色域", "NTSC色域") or item.get("color_gamut")
             ),
-            "weight_kg": parse_number(weight) or item["weight_kg"],
+            "weight_kg": parse_weight_kg(weight),
             "product_form": product_form,
             "evidence": {
                 "cpu": cpu_raw,

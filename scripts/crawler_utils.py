@@ -163,18 +163,122 @@ def parse_number(value: Any) -> float | None:
     return float(match.group(1)) if match else None
 
 
+_RANGE_SEPARATOR = r"(?:[-‐‑‒–—―−~/∼〜至到或、]+|to|or)"
+_CAPACITY_ALTERNATIVES = re.compile(
+    rf"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*([gt]b?)?\s*({_RANGE_SEPARATOR})\s*"
+    r"(\d+(?:\.\d+)?)\s*([gt]b?)(?![a-z0-9])", re.I)
+
+
+_CAP_TOKEN = re.compile(r"(?<![a-z0-9.])(\d{1,5})\s*(TB|GB|T|G)(?![a-z0-9])", re.I)
+_VRAM = re.compile(
+    r"(?:RTX|GTX|MX|RX)\s*(?:A|Pro\s*)?\d{3,4}(?:\s*(?:Ti|Super|Ada|M|XT))*"
+    r"(?:[\s‐‑‒–—―−(-]+)\d+\s*GB?(?![a-z0-9])|"
+    r"(?:显存|VRAM)\s*:?\s*\d+\s*GB?(?![a-z0-9])|\d+\s*GB?\s*(?:显存|VRAM|GDDR\d)", re.I)
+
+
+def _breakdowns(text):
+    """Accept an installed total only when its module count/sum agrees."""
+    def collapse(match):
+        total, unit = int(match[1]), match[2]
+        parts = match[3].replace(" ", "")
+        times = re.fullmatch(rf"(\d+){unit}[x×*](\d+)|(\d+)[x×*](\d+){unit}", parts, re.I)
+        if times:
+            numbers = [int(v) for v in times.groups() if v]
+            installed = numbers[0]*numbers[1]
+        elif re.fullmatch(rf"\d+{unit}(?:\+\d+{unit})+", parts, re.I):
+            installed = sum(map(int, re.findall(r"\d+", parts)))
+        else:
+            return match[0]
+        return str(total)+unit if total==installed else match[0]
+    return re.sub(r"(\d{1,5})\s*(TB|GB|T|G)\s*\(([\d.TBGbgtxX×*+ ]{1,70})\)",
+                  collapse, text, flags=re.I)
+
+
+def _capacity_text(title):
+    # Chinese suffixes such as 独显 and 版 are not Unicode word boundaries.
+    return _breakdowns(_VRAM.sub(" ", clean_text(title)))
+
+
+def capacity_options(value, *, title=False):
+    text = _capacity_text(value) if title else _breakdowns(clean_text(value))
+    if re.search(r"(?:可选|选配|可达|最高|最大支持|至多|up to).{0,16}\d+\s*[gt]b?(?![a-z0-9])", text, re.I):
+        return True
+    for match in _CAPACITY_ALTERNATIVES.finditer(text):
+        left, unit, sep, right, other = match.groups()
+        # Allow exactly one leading RAM/disk pair. A preceding capacity means
+        # a later pair such as 256GB/512GB describes storage alternatives.
+        if (title and sep == "/" and unit and unit.lower().startswith("g") and float(left) <= 256
+                and not _CAP_TOKEN.search(text[:match.start()])
+                and (other.lower().startswith("t") or float(right) >= max(128, 2*float(left)))
+                and not re.match(rf"\s*{_RANGE_SEPARATOR}\s*\d+(?:\.\d+)?\s*[gt]b?(?![a-z0-9])",
+                                 text[match.end():], re.I)):
+            continue
+        return True
+    return False
+
+
+def title_capacities(title):
+    """Only one unambiguous pair is a usable RAM + drive observation."""
+    text = _capacity_text(title)
+    pairs = _CAP_TOKEN.findall(text)
+    if len(pairs) != 2 or capacity_options(text,title=True):
+        return None
+    (ram,unit),(disk,disk_unit) = pairs
+    memory = int(ram)
+    storage = int(disk) * (1024 if disk_unit.upper().startswith("T") else 1)
+    if (not unit.upper().startswith("G") or not 0 < memory <= 256
+            or storage < 128 or storage <= memory):
+        return None
+    return memory,storage
+
+
 def parse_capacity_gb(value: Any) -> int | None:
-    text = clean_text(value).upper()
-    values: list[float] = []
-    for number, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(TB|GB)", text):
-        values.append(float(number) * (1024 if unit == "TB" else 1))
-    return int(max(values)) if values else None
+    text = _breakdowns(clean_text(value).upper())
+    if capacity_options(text):
+        return None
+    tokens = list(re.finditer(r"(?<![\d.])(\d{1,5}(?:\.\d+)?)\s*(TB|GB|T|G)(?![A-Z0-9])",text))
+    if len(tokens)!=1:
+        return None
+    tok=tokens[0]
+    # A part without a checked total is not a single installed capacity.
+    if (re.search(r"\d\s*[+*×X]\s*$",text[:tok.start()])
+            or re.match(r"\s*[+*×X]\s*\d",text[tok.end():])):
+        return None
+    amount = float(tok[1]) * (1024 if tok[2].startswith("T") else 1)
+    return int(amount) if amount > 0 and amount.is_integer() else None
+
+
+def ambiguous_capacity(value):
+    return bool(value and (capacity_options(value) or
+                _CAP_TOKEN.search(clean_text(value)) and parse_capacity_gb(value) is None))
+
+
+def measurement_range(value):
+    """Avoid lifting the endpoint of a range or alternative to a point value."""
+    return bool(re.search(
+        r"\d\s*(?:(?:m?W[·⋅]?h|kg|Gbps|Gbit/s|Gb/s|千克|公斤|克|毫瓦时|瓦时|尼特|nits?|cd/m2|%|Hz|英寸)\s*)?"
+        rf"{_RANGE_SEPARATOR}\s*\d", clean_text(value), re.I))
+
+
+def _measured(value, units: str, divisors: dict) -> float | None:
+    """Require one unambiguous, explicitly labelled, positive measurement."""
+    text = clean_text(value)
+    if measurement_range(text) or re.search(r"选配|可选|可达|起售|不支持", text):
+        return None
+    readings = set()
+    for match in re.finditer(rf"(?<![\d.-])(?<!\d,)(\d+(?:\.\d+)?)\s*({units})(?![a-z])", text, re.I):
+        amount = float(match[1]) / divisors.get(match[2].lower(), 1)
+        if amount > 0:
+            readings.add(amount)
+    return next(iter(readings)) if len(readings) == 1 else None
+
+
+def parse_weight_kg(value: Any) -> float | None:
+    return _measured(value, "kg|公斤|千克|g|克", {"g": 1000, "克": 1000})
 
 
 def parse_battery_wh(value: Any) -> float | None:
-    text = clean_text(value)
-    match = re.search(r"(\d+(?:\.\d+)?)\s*(?:Wh|瓦时)", text, re.I)
-    return float(match.group(1)) if match else None
+    return _measured(value, r"mWh|W[·⋅]?h|毫瓦时|瓦时", {"mwh": 1000, "毫瓦时": 1000})
 
 
 def parse_cpu_fields(cpu: str) -> tuple[str, str]:
@@ -459,6 +563,8 @@ _MODE = re.compile(r"SDR|典型|常规|普通|日常|持续|全屏|HDR|峰值|�
 
 def _brightness_readings(label: str, raw: str):
     text = clean_text(raw)
+    if measurement_range(text):
+        return
     if "亮度" in label and re.fullmatch(r"\d+(?:\.\d+)?", text):
         text += "nit"
     readings = list(_LUMINANCE.finditer(text))
@@ -540,7 +646,28 @@ _PORT = re.compile(
     r"接口|端口|USB|Type[-\s]?C|雷电|Thunderbolt|HDMI|DisplayPort|视频输出|外接显示器|PD(?:供电|充电)?|^ports?$", re.I
 )
 _TB = re.compile(r"(?:雷电|Thunderbolt|TB)\s*([345])(?:\.0)?(?!\d)", re.I)
-_LINK_RATE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*[Gg](?:bps|bit/s|b/s)")
+_RATE_UNIT = r"[Gg](?:bps|bit/s|b/s)(?![A-Za-z])"
+_LINK_RATE = re.compile(rf"(?<![\d.])(\d{{1,3}}(?:\.\d+)?)\s*{_RATE_UNIT}")
+_RANGE_NUMBER = r"\d{1,4}(?:\.\d+)?"
+_RATE_RANGE = re.compile(
+    rf"(?<![\d.]){_RANGE_NUMBER}(?:\s*(?:{_RATE_UNIT})?\s*{_RANGE_SEPARATOR}\s*{_RANGE_NUMBER})+"
+    rf"\s*{_RATE_UNIT}", re.I)
+
+
+def port_clauses(value):
+    """Preserve list-wide prohibitions, then isolate individual connector readings."""
+    for segment in re.split(r"[;,。|]", clean_text(value)):
+        if (_ASK.search(segment) or "?" in segment or re.search(
+                _STATUS, re.sub(r"(?<=\d)\s*×|×(?=\s*\d)", " ", segment), re.I)):
+            continue
+        # Remove only the ambiguous run, never fixed readings of a neighbour.
+        # A new connector count (、2×USB-C) is not a second rate.
+        cleaned = _RATE_RANGE.sub(";",segment)
+        for section in re.split(r"[;、]",cleaned):
+            if section:
+                yield section
+
+
 _PORT_CAPABILITIES = {
     "usb4": re.compile(_USB4, re.I),
     "usb_pd": re.compile(_PD, re.I),
@@ -604,11 +731,7 @@ def _spec_values(groups) -> dict:
     for field, pattern in _PORT_CAPABILITIES.items():
         result[field] = _BOOL.get(_state(_mentions(claims, pattern)))
     versions, rates = [], []
-    # Lists joined by 、, + or 和 share the surrounding qualification.
-    for segment in re.split(r"[；;,，。|]", ports):
-        if (_ASK.search(segment) or "?" in segment or re.search(
-                _STATUS, re.sub(r"(?<=\d)\s*×|×(?=\s*\d)", " ", segment), re.I)):
-            continue
+    for segment in port_clauses(ports):
         versions.extend(int(m[1]) for m in _TB.finditer(segment))
         rates.extend(float(m[1]) for m in _LINK_RATE.finditer(segment))
     result["thunderbolt_version"] = max(versions, default=None)
@@ -638,6 +761,28 @@ def apply_specifications(item: dict, specs: dict) -> dict:
     item.update(_spec_values(groups))
     item["ports"] = [clean_text(part) for part in _as_text(groups["ports"]).split("；") if part]
     evidence = item.setdefault("evidence", {})
+    # The key often carries a measurement unit or a colour space. Keep it
+    # even if the parsed value is numerically identical to the source text.
+    for field, labels in (
+        ("memory_gb", ("内存容量",)), ("storage_gb", ("硬盘容量", "存储容量")),
+        ("weight_kg", ("笔记本重量", "产品重量", "重量")), ("battery_wh", ("电池容量", "电池类型")),
+        ("refresh_rate", ("屏幕刷新率", "刷新率")), ("screen_size", ("屏幕尺寸",)),
+        ("resolution", ("屏幕分辨率", "分辨率")), ("screen_type", ("屏幕类型", "面板类型")),
+        ("color_gamut", ("DCI-P3色域", "色域", "屏幕色域", "sRGB色域", "NTSC色域")),
+        ("storage_protocol", ("硬盘描述", "硬盘接口", "硬盘类型", "硬盘接口类型")),
+    ):
+        snippets = [(k, clean_text(specs[k])) for k in labels if specs.get(k)]
+        if snippets and not evidence.get(field):
+            evidence[field] = _as_text(snippets)
+    # Do not fall back to a title-derived maximum when the source itself
+    # describes options. Keep the ambiguous statement in the raw evidence.
+    for field in ("memory_gb", "storage_gb"):
+        if evidence.get(field):
+            # An ambiguous native field takes precedence over title guesses.
+            item[field] = parse_capacity_gb(evidence[field])
+    for field in ("refresh_rate", "screen_size", "color_gamut"):
+        if measurement_range(evidence.get(field)):
+            item[field] = None
     for group, field in (("display", "brightness"), ("memory", "memory_expandable"),
                          ("storage", "storage_slots"), ("ports", "ports")):
         if groups[group]:
