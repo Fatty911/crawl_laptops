@@ -13,7 +13,7 @@ import time
 
 import requests
 
-from scripts.aws_batch import (ASSET, BEIJING, gap_slot, GAP_START, INCREMENT_START, HOSTS, REPO, SITES, atomic, check_batch, digest,
+from scripts.aws_batch import (ASSET, BEIJING, gap_slot, GAP_START, INCREMENT_START, HOSTS, REPO, SITES, ENCODING, atomic, check_batch, digest,
                                check_rows, lineage, period, tag)
 from scripts import processor_routes as routes
 from scripts.relay_candidate import deliver
@@ -419,6 +419,14 @@ def tick(directory, now, commit, *, gap=False):
     # A frozen batch can only be reconciled against its original dispatch,
     # captured bytes and published Release, never rebound to a newer commit.
     reconcile = state.get("runs") and state["runs"][-1].get("failed") and path.exists()
+    # A completed first pass can be followed by a failed subscription
+    # check. Prove that the second worker never ran before using pass one.
+    partial = None
+    if (gap and not path.exists() and state.get("attempts")==2
+            and state.get("completed_attempt")==1 and not state.get("phase")):
+        from scripts.partial_gap import verified_partial
+        partial = verified_partial(folder, state, local)
+        state.update(partial, commit=commit)
     if gap and state["commit"] != commit and not reconcile and uncollected_gap(folder, state, local):
         if state.get("pool_failures"):
             state.setdefault("pool_predecessors", []).append(state["commit"])
@@ -479,7 +487,7 @@ def tick(directory, now, commit, *, gap=False):
                 collect(folder, cache)
             state["completed_attempt"] = state["attempts"]
             save()
-        if state.get("completed_attempt") != state["attempts"]:
+        if state.get("completed_attempt") != state["attempts"] and partial is None:
             return finish("quarantined")
         sources = {s: json.loads((folder / (s + ".json")).read_bytes())
                    for s in HOSTS if (folder / (s + ".json")).exists()}
@@ -496,12 +504,19 @@ def tick(directory, now, commit, *, gap=False):
                 check_rows(source, rows)
             if not any(state["detail_targets"].values()):
                 return finish("no_candidates")
+        if partial is not None:
+            if (sources.keys()!=partial["carried"].keys() or any(
+                    digest(json.dumps(rows, **ENCODING).encode())!=partial["carried"][name]["sha256"]
+                    for name,rows in sources.items())):
+                raise ValueError("partial source changed before sealing")
         atomic(path, {"schema": 1, "commit": commit, "period": cycle, "started": state["started"],
                       **({"kind": "gap", "baseline_sha256": state["baseline_sha256"]} if gap else {}),
                       "sources": sources, "failed": failed, "carried": state.get("carried", {})})
     data = path.read_bytes()
     sha = digest(data)
     batch = check_batch(data, sha, cycle, state["commit"])
+    if partial is not None:
+        save()
     origin = lineage(batch, sha)
     if state.setdefault("origin", origin) != origin:
         raise ValueError("frozen snapshot changed")

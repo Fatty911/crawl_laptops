@@ -62,6 +62,8 @@ GitHub 和 CNB 用 GitHub 草稿交换输入和结果。GitLab 仅允许受保�
 
 ### 运行维护
 
+补采请求中，首轮已成功保存部分来源，第二轮仅在代理池准备阶段失败时，核对首轮的完成日志、启动时间、目标摘要、每源真实有效的当日记录及文件时间。旧版恢复还须核对次轮的独立服务调用、明确的准备失败与退出日志，确认没有启动第二轮爬虫。仅将通过校验的完整来源交给托管平台，缺失来源仍记失败，保留原采集版本和每源摘要。不能增加尝试次数、授予失败来源证据、重置隔离状态或改写已封存批次。
+
 PConline 优先读取本商品的参数页报价，其次使用同一商品卡片内的报价。人工复核的页面事实保存在 `config/verified_listings.json`，包括原页标题、网址、核对时间和参数页摘要。只允许给已通过准入的配置补充证据。同链接须核对标题，跨来源补链还须唯一匹配机型、CPU、内存、硬盘和显卡。已下市、暂无报价、区间价以及其他商品的推荐价不能充当单品报价。
 
 - AWS 使用仓库 `deploy/` 中的 systemd 单元。将已审查提交的 `scripts/`、`config/`、`crawl_state/zol/items.jsonl` 部署到 `/opt/crawl-laptops`，将 GitHub 完整提交号写到同目录的 `REVISION`。同时在 TREE 中记录 git rev-parse HEAD^{tree}，FRONTEND 中记录前端文件最后修改的 ISO 时间。处理平台的 main 必须有相同的 Git 树。运行机需 Python、requirements.txt 中的库、gh 和 `/opt/crawl-laptops-bin/mihomo`。将订阅配置放在权限为 0600 的 `/etc/crawl-laptops/subscriptions`，只让代理服务通过 systemd 读取。只启用 timer。
