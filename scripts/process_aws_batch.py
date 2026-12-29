@@ -69,12 +69,21 @@ def run(script, *args):
     subprocess.run([sys.executable, "scripts/" + script + ".py", *args], check=True)
 
 
-def stage(batch, origin, source, frontend, checkpoint=None):
+def stage(batch, origin, source, frontend, checkpoint=None, *, manufacturer=None):
     payload = json.loads(source.read_bytes())
     payload["aws"] = origin
     payload["crawledAt"] = max(datetime.fromisoformat(row["fetched_at"])
                                for rows in batch["sources"].values() for row in rows).isoformat()
     payload["frontendUpdatedAt"] = frontend
+    if manufacturer is not None or "manufacturer" in batch:
+        from scripts.oem_documents import enrich
+        if manufacturer is None:
+            enrich(payload, batch["manufacturer"], batch["period"], batch["commit"])
+        else:
+            enrich(payload, manufacturer, manufacturer["period"], manufacturer["producer"])
+    elif any("manufacturer_evidence" in item for item in payload["items"]):
+        from scripts.oem_evidence import apply_columns
+        apply_columns(payload, [])
     if checkpoint:
         payload["zolCheckpoint"] = checkpoint
     source.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -133,7 +142,7 @@ def process_gap(batch, origin, directory, frontend, prior):
     stage(batch, origin, output, frontend, prior.get("zolCheckpoint"))
 
 
-def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag):
+def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag, *, manufacturer=None):
     """Use the verified AWS observation for a reviewed correction without advancing the crawl."""
     payload = json.loads(BASE.read_bytes())
     if (origin != payload.get("aws") or origin != prior.get("aws")
@@ -157,7 +166,7 @@ def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag):
     checked["pipeline"]["reprocessed_from"] = baseline_tag
     source = directory / "reprocessed.json"
     source.write_text(json.dumps(checked, ensure_ascii=False), encoding="utf-8")
-    stage(batch, origin, source, frontend, prior.get("zolCheckpoint"))
+    stage(batch, origin, source, frontend, prior.get("zolCheckpoint"), manufacturer=manufacturer)
     latest = DOCS / "data/latest.json"
     run("verify_publish_superset", "--baseline", BASE, "--candidate", latest)
     run("audit_pages_payload", "--payload", latest, "--baseline", BASE)
@@ -202,7 +211,10 @@ def main():
             replay = False
             # stage() revalidates the original snapshot and audits the refreshed data.
             if os.getenv("REPROCESS_LISTINGS") == "true":
-                site = reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag)
+                from scripts.oem_refresh import receive as receive_inspection
+                inspection = receive_inspection(api, directory, baseline_tag, prior["latestSha256"])
+                site = reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag,
+                                          manufacturer=inspection)
             else:
                 ensure_checkpoint(directory)
                 stage(batch, origin, BASE, frontend, prior.get("zolCheckpoint"))

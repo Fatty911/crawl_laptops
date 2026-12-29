@@ -66,6 +66,8 @@ def verified_partial(folder, state, now):
     if local.strftime("%Y%m%d")!=folder.name or not GAP_START <= (local.hour,local.minute) <= (15,30):
         raise ValueError("unexpected original window")
     names={"worker-started.json","state.json","peer-targets.json","target-digest.json"}
+    if (folder/"manufacturer.json").is_file():
+        names.add("manufacturer.json")
     present={name for name in HOSTS if (folder/(name+".json")).is_file()}
     if (not 0<len(present)<len(HOSTS) or {p.name for p in folder.iterdir()} != names|{s+".json" for s in present}
             or any(p.is_symlink() or not p.is_file() or p.stat().st_size>MAX_BYTES for p in folder.iterdir())):
@@ -87,6 +89,10 @@ def verified_partial(folder, state, now):
             or digest(raw)!=json.loads(assets[routes.MANIFEST])["latestSha256"]
             or json.dumps(json.loads(raw)["items"],**ENCODING).encode()!=targets):
         raise ValueError("planning baseline mismatch")
+    if "manufacturer.json" in names:
+        official = folder/"manufacturer.json"
+        if not when.timestamp() <= official.stat().st_mtime <= end or official.stat().st_ctime>end:
+            raise ValueError("manufacturer evidence outside first attempt")
     carry={}
     for source in present:
         path=folder/(source+".json")

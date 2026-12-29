@@ -54,13 +54,13 @@ class PoolNotReady(ProxyError):
     """Only the readiness loop, before starting any collector, may raise this."""
 
 
-def start_pool(directory, cache, gap):
+def start_pool(directory, cache, gap, *, offset=0):
     # ExecStartPre reads one non-secret integer while the controller holds
     # STATE/lock. Replace any interrupted launch hint, including for increments.
     hint = cache.parent / WINDOW.name
     ledger = directory / "state.json"
     state = json.loads(ledger.read_bytes()) if gap and ledger.is_file() else {}
-    window = state.get("pool_failures", 0) + int("empty_attempt_commit" in state)
+    window = state.get("pool_failures", 0) + int("empty_attempt_commit" in state) + offset
     atomic(hint, window)
     try:
         subprocess.run(["systemctl", "start", UNIT], timeout=750, check=True)
@@ -509,7 +509,13 @@ def tick(directory, now, commit, *, gap=False):
                     digest(json.dumps(rows, **ENCODING).encode())!=partial["carried"][name]["sha256"]
                     for name,rows in sources.items())):
                 raise ValueError("partial source changed before sealing")
-        atomic(path, {"schema": 1, "commit": commit, "period": cycle, "started": state["started"],
+        extra = {}
+        official = folder / "manufacturer.json"
+        if official.exists() and not official.is_symlink() and official.stat().st_size <= 6 << 20:
+            evidence = json.loads(official.read_bytes())
+            if evidence.get("producer") == state["commit"] and evidence.get("period") == cycle:
+                extra["manufacturer"] = evidence
+        atomic(path, {"schema": 1, "commit": commit, "period": cycle, "started": state["started"], **extra,
                       **({"kind": "gap", "baseline_sha256": state["baseline_sha256"]} if gap else {}),
                       "sources": sources, "failed": failed, "carried": state.get("carried", {})})
     data = path.read_bytes()

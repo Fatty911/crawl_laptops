@@ -620,7 +620,17 @@ def worker(directory, cache, gap_day=None):
     with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
         list(pool.map(run, HOSTS))
     check_live()
+    # The optional official catalogue shares the source pacer and deadline.
+    # It neither replaces a ranking observation nor counts as a product source.
+    if old.get("published") and time.monotonic() + 40 < deadline:
+        from scripts.oem_collect import collect_to
+        collect_to(directory, old["published"], pacer, deadline)
+        check_live()
 
 
 if __name__ == "__main__":
-    worker(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])
+    if sys.argv[3:] == ["--manufacturer"]:
+        from scripts.oem_collect import standalone
+        standalone(Path(sys.argv[1]))
+    else:
+        worker(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])
