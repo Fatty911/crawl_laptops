@@ -17,17 +17,16 @@ from scripts.catalog_evidence import apply_listing_facts
 from scripts.gap_evidence import attach_links
 from scripts.hosted_processor import PUBLIC
 from scripts.merge_data import revalidate_payload
+from scripts.zol_provenance import HISTORY, HISTORY_SHA, SNAPSHOT_ENV, checkpoint, index_snapshot
 from scripts.publish_github_release import GitHub
 
 BASE = Path("baseline/laptops-latest.json")
 PRIOR_SITE = Path("/tmp/cnb-verified-baseline-site")
 BASE_TAG = Path("/tmp/cnb-verified-baseline-assets/selected-release.txt")
 DOCS = Path("docs")
-HISTORY = "7ceb6f143046129193aa9af5dc3be6802ba47044"
-HISTORY_SHA = "4cbffa80f39797bcd594c9ce111dda427b608662c11b3320674f59feca8752dc"
 
 
-def archived_zol():
+def archived_zol(destination=None):
     """Last pre-reset detail checkpoint. Keep original dates, discard obsolete prices."""
     url = f"https://raw.githubusercontent.com/{REPO}/{HISTORY}/crawl_state/zol/enriched.jsonl"
     with urllib.request.urlopen(url, timeout=90) as response:
@@ -36,6 +35,9 @@ def archived_zol():
         raise ValueError("wrong historical ZOL checkpoint")
     records = [json.loads(line) for line in data.splitlines()]
     check_rows("ZOL", records, archive=True)
+    if destination is not None:
+        index_snapshot(data)
+        destination.write_bytes(data)
     return [{**row, "price": None, "checkpoint": HISTORY} for row in records if not row.get("crawl_warning")]
 
 
@@ -79,7 +81,18 @@ def stage(batch, origin, source, frontend, checkpoint=None):
     run("prepare_pages_payload", "--input", source, "--docs-dir", DOCS)
 
 
+def ensure_checkpoint(directory):
+    """A shallow checkout must obtain the same pinned archive before any baseline replay."""
+    if not checkpoint():
+        snapshot = directory / "verified-zol.jsonl"
+        archived_zol(snapshot)
+        os.environ[SNAPSHOT_ENV] = str(snapshot.resolve())
+        if not checkpoint():
+            raise ValueError("missing verified ZOL checkpoint")
+
+
 def process(batch, origin, directory, frontend, history=()):
+    ensure_checkpoint(directory)
     inputs = []
     for name in HOSTS:
         records = batch["sources"].get(name, [])
@@ -102,6 +115,7 @@ def process(batch, origin, directory, frontend, history=()):
 
 
 def process_gap(batch, origin, directory, frontend, prior):
+    ensure_checkpoint(directory)
     if digest(BASE.read_bytes()) != batch["baseline_sha256"]:
         raise ValueError("published baseline changed since gap planning")
     output = directory / "linked.json"
@@ -125,9 +139,20 @@ def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag):
     if (origin != payload.get("aws") or origin != prior.get("aws")
             or digest(BASE.read_bytes()) != prior.get("latestSha256")):
         raise ValueError("listing refresh baseline mismatch")
+    # Reapply the exact same archived observations in every subprocess, even
+    # with a shallow CI checkout. Never admit a missing keyboard by inference.
+    ensure_checkpoint(directory)
     checked, quarantine = revalidate_payload(payload, verified_batch=batch)
     if quarantine:
-        raise ValueError("listing correction cannot remove published configurations")
+        for entry in quarantine:
+            proof = entry.get("native_recheck") or {}
+            allowed = {k+"_not_confirmed" for k in proof.get("fields", [])
+                       if k in ("numeric_keypad", "keyboard_backlight")}
+            if (proof.get("sha256") != HISTORY_SHA or not entry["reasons"]
+                    or not set(entry["reasons"]) <= allowed):
+                raise ValueError("unproven loss of a published configuration")
+        (directory / "recheck.json").write_text(json.dumps(quarantine), encoding="utf-8")
+        print("withdrawn keyboard evidence", len(quarantine), flush=True)
     checked["generated_at"] = datetime.now(timezone.utc).isoformat()
     checked["pipeline"]["reprocessed_from"] = baseline_tag
     source = directory / "reprocessed.json"
@@ -179,6 +204,7 @@ def main():
             if os.getenv("REPROCESS_LISTINGS") == "true":
                 site = reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag)
             else:
+                ensure_checkpoint(directory)
                 stage(batch, origin, BASE, frontend, prior.get("zolCheckpoint"))
         elif replay:
             # A mirror may have failed after the immutable primary release was published.

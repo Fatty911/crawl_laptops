@@ -9,6 +9,7 @@ import json
 import re
 import sys
 import unicodedata
+from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,10 +18,14 @@ from typing import Any, Iterable
 if __package__:
     from .crawler_utils import clean_catalog_fields, keyboard_states, normalize_resolution
     from .pc_reviewed import detach_disproved_link
+    from .evidence_checks import cpu_edition_conflict
+    from .zol_provenance import HISTORY, checkpoint, index_snapshot, repair_observation
     from .catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
 else:
     from crawler_utils import clean_catalog_fields, keyboard_states, normalize_resolution
     from pc_reviewed import detach_disproved_link
+    from evidence_checks import cpu_edition_conflict
+    from zol_provenance import HISTORY, checkpoint, index_snapshot, repair_observation
     from catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
 
 SOURCE_ALIASES = {
@@ -711,7 +716,8 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
         "source_url",
         "source_urls",
         "source_rank",
-        "source_ranks",
+        "source_ranks", "fetched_at", "checkpoint", "evidence", "native_recheck", "superseded_gpu_reports",
+        "manufacturer_evidence", "conflict_kinds", "comparison_notes",
         "numeric_keypad",
         "keyboard_backlight", "field_evidence", "offers", "conflicts", "official_verified",
         "keyboard_fact_sources", "official_keypad", "dedicated_gpu_state", "keyboard_states",
@@ -770,7 +776,11 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
                 source_ranks[source] = min(rank, source_ranks.get(source, rank))
         if isinstance(record.get("evidence"), dict):
             for key, text in record["evidence"].items():
-                if not evidence.get(key):
+                # A second listing has its own field reports. Do not make its
+                # parameter table look like the primary product's prose.
+                if (not evidence.get(key) and (record is ordered[0]
+                        or record.get("source_url") and record.get("source_url") == merged.get("source_url")
+                        and record.get("fetched_at") == merged.get("fetched_at"))):
                     evidence[key] = text
 
     merged["numeric_keypad"] = _merged_bool(records, "numeric_keypad")
@@ -850,6 +860,8 @@ def _cfg_compatible(a: Any, b: Any) -> bool:
 def compatible_sku(left, right):
     if left is right:
         return True
+    if cpu_edition_conflict(left, right):
+        return False
     if disputed_identity(left) or disputed_identity(right):
         return bool(left.get("source_url") or left.get("source_product_id")) and (
             configuration_signature(left) == configuration_signature(right))
@@ -948,18 +960,28 @@ def merge_records(
     return accepted, rejected
 
 
-def revalidate_payload(payload, *, verified_batch=None):
+def revalidate_payload(payload, *, verified_batch=None, archive_bytes=None):
     """Migrate old, derived admissions without losing the original source snapshot."""
     if payload.get("count", len(payload["items"])) != len(payload["items"]):
         raise ValueError("baseline count mismatch")
     kept, rejected = [], []
+    archive = index_snapshot(archive_bytes) if archive_bytes is not None else (checkpoint() if payload.get("aws") else {})
+    if payload.get("aws") and not archive and any(i.get("checkpoint")==HISTORY for i in payload["items"]):
+        raise ValueError("archived catalogue requires the verified ZOL snapshot")
+    registered = {i.get("source_urls", {}).get("ZOL") for i in payload["items"]}
+    primary = Counter(i.get("source_url") for i in payload["items"])
     for original in payload["items"]:
-        row = recheck_keyboard(deepcopy(original))
+        row = deepcopy(original)
+        url = row.get("source_url")
+        restored = (repair_observation(row, archive, url not in registered and primary[url] == 1)
+                    if payload.get("aws") else [])
+        row = recheck_keyboard(row)
         detach_disproved_link(row)
         allowed, reasons = meets_publish_requirements(row)
         if not allowed:
             rejected.append({"identity_key": original.get("identity_key"),
-                             "source_url": original.get("source_url"), "reasons": reasons})
+                             "source_url": original.get("source_url"), "reasons": reasons,
+                             **({"native_recheck":row["native_recheck"]} if restored else {})})
             continue
         set_series(row)
         row["identity_key"] = build_identity_key(row)

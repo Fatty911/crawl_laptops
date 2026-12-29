@@ -8,15 +8,18 @@ import json
 import hashlib
 import os
 import subprocess
+import urllib.request
 from pathlib import Path
 
 try:
     from scripts.audit_pages_payload import audit_payload
     from scripts.catalog_evidence import apply_listing_facts
+    from scripts.zol_provenance import HISTORY, ARCHIVE_PATH, checkpoint
     from scripts.merge_data import revalidate_payload, enrich_item
 except ModuleNotFoundError:
     from audit_pages_payload import audit_payload
     from catalog_evidence import apply_listing_facts
+    from zol_provenance import HISTORY, ARCHIVE_PATH, checkpoint
     from merge_data import revalidate_payload, enrich_item
 
 
@@ -52,7 +55,15 @@ def main() -> int:
     args = parser.parse_args()
     source = Path(args.input)
     original = json.loads(source.read_text(encoding="utf-8"))
-    payload, quarantine = revalidate_payload(original)
+    # Manual Pages jobs may use a shallow checkout. Fetch only the same
+    # pinned public Git object, never a live product page or a moving ref.
+    archived = None
+    if (os.getenv("GITHUB_ACTIONS") == "true" and original.get("aws")
+            and any(i.get("checkpoint")==HISTORY for i in original["items"]) and not checkpoint()):
+        url = f"https://raw.githubusercontent.com/Fatty911/crawl_laptops/{HISTORY}/{ARCHIVE_PATH}"
+        with urllib.request.urlopen(url, timeout=90) as response:
+            archived = response.read(12*1024*1024+1)
+    payload, quarantine = revalidate_payload(original, archive_bytes=archived)
     if args.recheck_report:
         if args.recheck_report.resolve().is_relative_to(Path(args.docs_dir).resolve()):
             raise SystemExit("recheck report cannot go in the public site")
