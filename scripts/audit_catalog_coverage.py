@@ -32,7 +32,7 @@ MAKER = {"confirmed": "具体配置一致", "disagrees": "具体配置有分歧"
 HOSTS = {
     "华硕": {"www.asus.com.cn"}, "ROG": {"www.asus.com.cn"}, "荣耀": {"www.honor.com"},
     "宏碁": {"www.acer.com.cn", "www.acer.com"}, "神舟": {"www.hasee.com","www.hasee.net"},
-    "机械革命": {"www.mechrevo.com", "mall.mechrevo.com"},
+    "惠普": {"www.hpstore.cn"}, "机械革命": {"www.mechrevo.com", "mall.mechrevo.com"},
     "联想": {"psref.lenovo.com", "think.lenovo.com.cn", "www.lenovo.com.cn", "s.lenovo.com.cn",
            "mactivity.lenovo.com.cn", "mitem.lenovo.com.cn"},
 }

@@ -526,6 +526,9 @@ def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
             print("PConline gap pages", json.dumps({"planned": scan, "nonempty": observed_pages,
                                                     "distinct_cards": len(cards)}), flush=True)
         selected = choose_ranked(source, cards, peers or {}, gap=bool(gap_day))
+        if source == "PConline" and gap_day and peers:
+            selected = pc_focus.series_seeds(selected, cards.values(),
+                pc_focus.missing_index(target_priorities(peers)), gap_slot(gap_day) or 0)
         print(source, "ranked", len(cards), "selected", len(selected), flush=True)
         if not gap_day:
             selected.sort(key=lambda row: row.get("detail_priority", 7))
@@ -629,8 +632,8 @@ def worker(directory, cache, gap_day=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[3:] == ["--manufacturer"]:
+    if sys.argv[3:] in (["--manufacturer"], ["--supplement"]):
         from scripts.oem_collect import standalone
-        standalone(Path(sys.argv[1]))
+        standalone(Path(sys.argv[1]), include_pc=sys.argv[3] == "--supplement")
     else:
         worker(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])

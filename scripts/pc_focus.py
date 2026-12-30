@@ -13,7 +13,7 @@ from scripts.catalog_quality import gpu_model
 
 def past_cards(directory, day):
     """Read at most 10 earlier accepted snapshots. Never take a price or proof from a hint."""
-    if directory.name != day or directory.parent.name != "gaps":
+    if directory.name != day or directory.parent.name != "gaps" or not directory.parent.is_dir():
         return []
     latest = {}
     folders = sorted((p for p in directory.parent.iterdir() if re.fullmatch("[0-9]{8}", p.name)
@@ -130,6 +130,25 @@ def _rotate(pages, slot, width):
     return pages[start:] + pages[:start]
 
 
+def series_seeds(selected, cards, focus, slot, *, limit=5):
+    """Use spare ranking seats for finding series, never as a matching signal."""
+    targets = [r for r in selected if r.get("gap_target")]
+    spare = [r for r in selected if not r.get("gap_target")]
+    active = {family_hint(r) for r in targets}
+    choices = {}
+    for row in sorted(cards, key=lambda r: r["source_rank"]):
+        key = family_hint(row)
+        if key in active or not focus.get(key) or not re.fullmatch(
+                r"https://product\.pconline\.com\.cn/notebook/[a-z0-9_-]+/[1-9][0-9]*\.html", row.get("source_url") or ""):
+            continue
+        choices.setdefault(key, row)
+    ordered = sorted(choices, key=lambda k: (min(p for p,_ in focus[k]), -len(focus[k])))
+    seeds = [dict(choices[k], gap_target=True, series_probe=True)
+             for k in _rotate(ordered, slot, limit)[:min(limit, len(spare))]]
+    used = {r["source_product_id"] for r in seeds}
+    return (targets + seeds + [r for r in spare if r["source_product_id"] not in used])[:len(selected)]
+
+
 def followup_pages(original, old, focus, slot, *, refresh=(), linked=()):
     """Keep the regular rotation. Revisit useful pages and explore deeper ranks."""
     scores = {}
@@ -138,7 +157,8 @@ def followup_pages(original, old, focus, slot, *, refresh=(), linked=()):
             continue
         warning = card.get("crawl_warning")
         if warning not in {"detail_failed:ProxyError", "detail_failed:ConnectTimeout",
-                           "detail_failed:ReadTimeout", "ranking_only"}:
+                           "detail_failed:ReadTimeout", "detail_failed:http_502",
+                           "detail_failed:http_503", "detail_failed:http_504", "ranking_only"}:
             continue
         priority = hint_priority(card, focus)
         if priority is not None:

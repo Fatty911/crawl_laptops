@@ -154,7 +154,8 @@ def main():
                             time.sleep(2)
                     if ready:
                         atomic(marker,context)
-                        isolated_worker(folder, STATE/"accepted.json", "--manufacturer")
+                        mode = "--supplement" if os.getenv("LAPTOP_INCLUDE_PC") == "1" else "--manufacturer"
+                        isolated_worker(folder, STATE/"accepted.json", mode)
                         break
                 finally:
                     subprocess.run(["systemctl","stop", UNIT],check=True,timeout=45)

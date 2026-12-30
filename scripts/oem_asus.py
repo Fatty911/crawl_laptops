@@ -38,9 +38,10 @@ def discover(brand, url, soup):
     return [(u,n) for u,n in links.items() if u != url]
 
 
-def family_pages(items, year):
+def family_pages(items, year, slot=0):
     """Generate possible regional family URLs. Never infer product year from the slug."""
     scores = Counter()
+    covered = set()
     for item in items:
         if item.get("brand") != "华硕" or "天选" not in item.get("title", ""):
             continue
@@ -54,12 +55,19 @@ def family_pages(items, year):
             continue
         # Multiple generations can share one official page. Query by chassis
         # class and date, then verify only the literal Chinese names on the page.
-        priority = 30 if item.get("conflicts") else 3 if item.get("source_count") == 1 else 1
+        evidence = item.get("manufacturer_evidence") or {}
+        covered.update(fact["url"] for fact in evidence.values() if fact.get("url"))
+        priority = 1 if evidence else 6 if item.get("conflicts") else 3 if item.get("source_count") == 1 else 1
         family = f"asus-tuf-gaming-{vendor}{int(size)}"
-        for delta in range(5):
-            link = ROOT + "for-gaming/tuf-gaming/" + family + f"-{year-delta}/techspec/"
-            scores[link] += priority * (6-delta)
-    return [link for link, _ in scores.most_common()]
+        scores[family] += priority
+    # Cover different chassis before trying other years of the same one.
+    # Rotate the middle of the five-year window rather than repeatedly probing only the newest pages.
+    candidates = []
+    for step in range(5):
+        delta = (slot + step + 2) % 5
+        for family, _ in scores.most_common():
+            candidates.append(ROOT + "for-gaming/tuf-gaming/" + family + f"-{year-delta}/techspec/")
+    return sorted(candidates, key=lambda link: link in covered)
 
 
 def columns(brand, url, soup):

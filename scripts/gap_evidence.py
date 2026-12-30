@@ -408,6 +408,22 @@ def correct_reviewed_owner(payload, raw_batch=None):
     return True
 
 
+def _complete_peer(row, item):
+    # The supplemental lane must never promote a title-only match or a spare series seed.
+    raw = row.get("evidence") or {}
+    return (not item.get("gpu_conflict") and all(_title_agrees(r, complete=True) for r in (row, item))
+            and all(row.get(k) and row[k] == item.get(k)
+                    for k in ("screen_size", "refresh_rate", "memory_gb", "storage_gb"))
+            and re.fullmatch(r"\d{3,5}×\d{3,5}", normalize_resolution(row.get("resolution")) or "")
+            and normalize_resolution(row["resolution"]) == normalize_resolution(item.get("resolution"))
+            and raw.get("pc_model") and row["title"].endswith(raw["pc_model"])
+            and all(raw.get(k) and raw[k] != row["title"] for k in ("cpu","gpu"))
+            and all(parse_capacity_gb(raw.get(k)) == row[k] for k in ("memory_gb","storage_gb"))
+            and canonical_cpu_identity({"cpu":raw["cpu"]}) == canonical_cpu_identity(row)
+            and bool(gpu_model(raw["gpu"], integrated=True))
+            and gpu_model(raw["gpu"], integrated=True) == gpu_model(item.get("gpu"), integrated=True))
+
+
 def _diagnostics():
     return {"rows": 0, "detail_targets": 0, "detail_success": 0, "linked_mismatch": 0,
             "discarded": Counter(), "failures": Counter(), "rebuilt": 0, "added": 0,
@@ -425,7 +441,7 @@ def _detail_failure(row):
     return "other_warning" if warning else "invalid_native"
 
 
-def attach_links(payload, batch, *, replay_brand_pairs=False):
+def attach_links(payload, batch, *, replay_brand_pairs=False, new_peers_only=False):
     items = payload["items"]
     by_identity = defaultdict(list)
     owners = defaultdict(list)
@@ -451,7 +467,7 @@ def attach_links(payload, batch, *, replay_brand_pairs=False):
         report["recovered"] = 0
         native_ids = Counter(str(row.get("source_product_id")) for row in rows)
         for row in rows:
-            if row.get("gap_target") is not True:
+            if row.get("series_probe") or row.get("gap_target") is not True:
                 report["discarded"]["not_targeted"] += 1
                 continue
             report["detail_targets"] += 1
@@ -490,6 +506,9 @@ def attach_links(payload, batch, *, replay_brand_pairs=False):
             continue
         if not linked and (source in item["atomic_source_names"] or source in item.get("source_urls", {})):
             report["discarded"]["different_url"] += 1
+            continue
+        if new_peers_only and (linked or source != "PConline" or not _complete_peer(row, item)):
+            report["discarded"]["outside_supplement"] += 1
             continue
         if replay_brand_pairs and (linked or source != "PConline" or not _parallel_title(row, item)):
             report["discarded"]["outside_replay"] += 1

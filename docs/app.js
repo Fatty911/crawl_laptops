@@ -207,7 +207,7 @@
     "s.lenovo.com.cn", "mactivity.lenovo.com.cn", "mitem.lenovo.com.cn"];
   const makerHosts = new Map([
     ["华硕", ["www.asus.com.cn"]], ["ROG", ["www.asus.com.cn"]],
-    ["荣耀", ["www.honor.com"]], ["神舟", ["www.hasee.com", "www.hasee.net"]],
+    ["惠普", ["www.hpstore.cn"]], ["荣耀", ["www.honor.com"]], ["神舟", ["www.hasee.com", "www.hasee.net"]],
     ["宏碁", ["www.acer.com.cn", "www.acer.com"]],
     ["机械革命", ["www.mechrevo.com", "mall.mechrevo.com"]],
     ["联想",lenovoHosts], ["ThinkPad",lenovoHosts], ["ThinkBook",lenovoHosts],

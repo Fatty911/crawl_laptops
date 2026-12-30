@@ -45,15 +45,19 @@ def collect_documents(items, session, deadline, period, producer, check_live, *,
             heapq.heappush(pending,(order,brand,url))
     for brand in sorted(scores):
         for i,url in enumerate(SEEDS[brand]):
-            push(i if i==0 else 18+i,brand,url)
+            priority = 0 if i == 0 else 18+i
+            if brand == "机械革命" or url.endswith("/for-home/vivobook/"):
+                priority = i
+            push(priority,brand,url)
     if "华硕" in scores:
-        series = oem_asus.family_pages(items,int(period[:4]))
+        series = oem_asus.family_pages(items,int(period[:4]),slot)
         # Broad discovery resumes at a different class on each pass.
         for i,url in enumerate(series):
-            push(3 + i if i<9 else 24+(i+slot*3)%len(series),"华硕",url)
+            push(4 + i if i<9 else 24+(i+slot*3)%len(series),"华硕",url)
     total = attempted = 0
+    retried = set()
     while pending and attempted < LIMIT and deadline-time.monotonic()>40:
-        _,brand,url = heapq.heappop(pending)
+        order,brand,url = heapq.heappop(pending)
         host = urlsplit(url).netloc
         if host in refused or url in seen or not allowed(brand,url):
             continue
@@ -81,6 +85,16 @@ def collect_documents(items, session, deadline, period, producer, check_live, *,
         except requests.RequestException as exc:
             stats[type(exc).__name__]+=1
             outcomes[brand]["transport_error"]+=1
+            # Only a timeout or a broken stream before a response. No HTTP
+            # rejection, certificate problem or redirect authorizes a retry.
+            transient = isinstance(exc, requests.Timeout) or (
+                isinstance(exc, requests.exceptions.SSLError)
+                and "EOF" in str(exc) and "CERTIFICATE" not in str(exc).upper())
+            if (transient and exc.response is None and url not in retried and len(retried)<4
+                    and brand in {"华硕", "机械革命", "惠普"} and order < 12):
+                retried.add(url)
+                seen.remove(url)
+                push(order+2, brand, url)
             continue
         soup = page(url,buf)
         if soup is None:
@@ -107,12 +121,20 @@ def collect_documents(items, session, deadline, period, producer, check_live, *,
                            if label and (label==k or k.startswith(label) and k[len(label):].isdigit())),
                           default=5)
                 offset=(position+slot*3)%100
-                push(1+match*5 if match<4 else 25+offset,division,link)
+                priority = 1+match*5 if match<4 else 25+offset
+                if division in ("惠普","机械革命") and match < 4:
+                    priority = 2 + min(position, 9) / 10
+                if division == "华硕" and "/vivobook/" in link:
+                    # Class hints only. The actual model comes from the canonical table.
+                    if any(f"无畏{size}" in k and (f"-{size}-" in link or f"s{size}-" in link)
+                           for size in (15, 16, 17) for k in scores[division]):
+                        priority = 7 + position / 100
+                push(priority,division,link)
     print("manufacturer pages",len(result["pages"]),"requests",attempted,"outcomes",dict(stats),flush=True)
     return result
 
 
-def collect_to(directory, items, pacer, deadline):
+def collect_to(directory, items, pacer, deadline, *, extra=None):
     from scripts.aws_collect import check_live, session_for, _pc_gap_transport
     revision=Path(__file__).resolve().parents[1]/"REVISION"
     if not items or not revision.is_file() or (directory/"manufacturer.json").exists():
@@ -123,15 +145,28 @@ def collect_to(directory, items, pacer, deadline):
         bundle=collect_documents(items,session,deadline,now.strftime("%Y%m%d"),
                                  revision.read_text().strip(),check_live,slot=now.toordinal())
     if bundle["pages"]:
+        if extra is not None:
+            bundle["pc_supplement"] = extra
+            if len(json.dumps(bundle, **ENCODING).encode()) > BUNDLE_LIMIT-4096:
+                raise ValueError("combined supplement exceeds private bundle limit")
         atomic(directory/"manufacturer.json",bundle)
 
 
-def standalone(directory):
+def standalone(directory, *, include_pc=False):
     """Explicit supplementary inspection; never advance the scheduled cursors."""
     from scripts.aws_collect import check_live, check_strategy, check_isolation, RequestPacer
     check_isolation()
     check_strategy()
     check_live()
     items=json.loads((directory/"peer-targets.json").read_bytes())
-    collect_to(directory,items,RequestPacer(),time.monotonic()+480)
+    pacer = RequestPacer()
+    extra = None
+    if include_pc:
+        from scripts.pc_inspection import capture
+        try:
+            extra = capture(directory, items, pacer, time.monotonic()+965)
+        except (requests.RequestException, ValueError) as exc:
+            print("PConline supplement incomplete", type(exc).__name__, flush=True)
+        check_live()
+    collect_to(directory, items, pacer, time.monotonic()+540, extra=extra)
     check_live()

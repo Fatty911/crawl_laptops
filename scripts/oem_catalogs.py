@@ -6,6 +6,8 @@ import json
 import re
 from urllib.parse import urljoin
 
+from scripts import oem_storefronts as shops
+
 
 _THINK = ("ThinkPad", "ThinkBook")
 _LENOVO_INDEX = "https://mactivity.lenovo.com.cn/smb/2024/11.html"
@@ -13,7 +15,7 @@ SEEDS = {
     "荣耀": ["https://www.honor.com/cn/laptops/"],
     "宏碁": ["https://www.acer.com.cn/category.html?parentid=324"],
     "神舟": ["https://www.hasee.com/goods/index/1","https://www.hasee.net/"],
-    "机械革命": ["https://mall.mechrevo.com/game"],
+    **shops.SEEDS,
     **{brand: [_LENOVO_INDEX, "https://psref.lenovo.com/"] for brand in _THINK},
 }
 
@@ -33,7 +35,7 @@ def allowed(brand, url):
         return False
     if url in SEEDS[brand]:
         return True
-    return bool((brand == "荣耀" and (_HONOR.fullmatch(url) or _STORE.fullmatch(url)))
+    return bool(shops.allowed(brand, url) or (brand == "荣耀" and (_HONOR.fullmatch(url) or _STORE.fullmatch(url)))
                 or (brand == "宏碁" and _ACER.fullmatch(url))
                 or (brand == "神舟" and _HASEE.fullmatch(url))
                 or (brand in _THINK and _LENOVO_ITEM.fullmatch(url)))
@@ -56,6 +58,9 @@ def _bound(brand, url, soup):
     if soup is None or not allowed(brand, url):
         return False
     canonical = soup.select('link[rel~="canonical"]')
+    if brand in shops.SEEDS:
+        return len(canonical)==1 and canonical[0].get("href") in (
+            (url, shops.MR) if brand == "机械革命" else (url,))
     if brand == "荣耀" and (_STORE.fullmatch(url) or url.endswith("/spec/")) and not canonical:
         return False
     if brand in _THINK and url == _LENOVO_INDEX:
@@ -191,6 +196,8 @@ def discover(brand, url, soup):
     """Return deduplicated same-brand catalogue links. Never execute page scripts."""
     if not _bound(brand, url, soup):
         return []
+    if brand in shops.SEEDS:
+        return shops.discover(brand, url, soup)
     parser = {"荣耀": _honor_links, "宏碁": _acer_links, "神舟": _hasee_links}.get(brand)
     names = defaultdict(set)
     if brand in _THINK:
@@ -307,6 +314,8 @@ def columns(brand, url, soup):
     """Do not manufacture product columns from shop cards, navigation or script shells."""
     if not _bound(brand, url, soup):
         return []
+    if brand in shops.SEEDS:
+        return shops.columns(brand, url, soup)
     if brand == "荣耀" and url.endswith("/spec/"):
         return _honor_columns(soup)
     if brand in _THINK and url == _LENOVO_INDEX:

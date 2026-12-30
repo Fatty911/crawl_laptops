@@ -160,6 +160,26 @@ def replay_brand_pairs(payload, batch):
                                            before=stats["multi_before"], after=stats["multi_after"])
 
 
+def apply_pc_supplement(payload, manufacturer, baseline_tag, planned):
+    """Only apply the current inspection. A replay of old OEM pages is never a fresh PC batch."""
+    if not manufacturer or "pc_supplement" not in manufacturer:
+        return
+    if manufacturer.get("baseline") != baseline_tag or manufacturer.get("baseline_sha256") != planned:
+        if os.getenv("AWS_OEM_REPLAY_ID"):
+            return
+        raise ValueError("supplement changed baseline")
+    from scripts.pc_inspection import verify
+    rows = verify(manufacturer["pc_supplement"], manufacturer["period"])
+    view = dict(items=payload["items"], sources=payload["sources"])
+    data = dict(kind="gap", period=manufacturer["period"], sources={"PConline":rows})
+    stats = attach_links(view, data, new_peers_only=True)
+    pipeline = payload["pipeline"]
+    if stats["added_links"] and "gap" in pipeline:
+        pipeline["previous_gap"] = pipeline.pop("gap")
+    payload["sources"] = view["sources"]
+    pipeline["pc_supplement"] = stats
+
+
 def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag, *, manufacturer=None):
     """Use the verified AWS observation for a reviewed correction without advancing the crawl."""
     payload = json.loads(BASE.read_bytes())
@@ -181,6 +201,7 @@ def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag, 
         (directory / "recheck.json").write_text(json.dumps(quarantine), encoding="utf-8")
         print("withdrawn keyboard evidence", len(quarantine), flush=True)
     replay_brand_pairs(checked, batch)
+    apply_pc_supplement(checked, manufacturer, baseline_tag, prior["latestSha256"])
     checked["generated_at"] = datetime.now(timezone.utc).isoformat()
     checked["pipeline"]["reprocessed_from"] = baseline_tag
     source = directory / "reprocessed.json"

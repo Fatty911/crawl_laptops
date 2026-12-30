@@ -47,6 +47,9 @@ def unpack(data, period, producer, now=None):
             or len(json.dumps(data,**ENCODING).encode()) > BUNDLE_LIMIT
             or not isinstance(data.get("pages"),list) or len(data["pages"]) > LIMIT):
         raise ValueError("invalid manufacturer bundle")
+    if "pc_supplement" in data:
+        from scripts.pc_inspection import verify
+        verify(data["pc_supplement"], period, now)
     seen = set()
     total = 0
     for record in data["pages"]:
