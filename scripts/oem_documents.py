@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 
 from scripts.aws_batch import BEIJING, ENCODING, digest
 from scripts.oem_evidence import SEEDS, allowed, adapter, apply_columns
-from scripts import oem_catalogs
+from scripts import oem_catalogs, oem_forecast, oem_sitemaps
 
 LIMIT = 24
 PAGE_LIMIT = 3 << 20
@@ -38,6 +38,39 @@ def packet(url, raw, stamp):
         gzip.compress(raw, compresslevel=6, mtime=0)).decode("ascii"))
 
 
+def discovery_stats(data):
+    """Publish only a bounded count of requests and returned HTML, never guessed links."""
+    if "discovery" not in data:
+        return {}
+    obj = data["discovery"]
+    if (not isinstance(obj, dict) or not isinstance(obj.get("trials"), list)
+            or len(obj["trials"])>oem_forecast.EXTRA):
+        raise ValueError("invalid discovery budget")
+    result = {}
+    for key,limit in (("map_requests",oem_sitemaps.MAX_MAPS),("maps_read",oem_sitemaps.MAX_MAPS),
+                      ("map_links",oem_sitemaps.MAX_MAPS*1500)):
+        n = obj.get(key,0)
+        if type(n) is not int or not 0<=n<=limit:
+            raise ValueError("invalid discovery counters")
+        result[key] = n
+    if result["maps_read"]>result["map_requests"]:
+        raise ValueError("inconsistent discovery counters")
+    sources, states = Counter(), Counter()
+    fetched = {r["url"] for r in data["pages"]}
+    seen = set()
+    for trial in obj["trials"]:
+        if not isinstance(trial,list) or len(trial)!=4 or not all(isinstance(v,str) and v for v in trial):
+            raise ValueError("invalid discovery trial")
+        brand,kind,url,state = trial
+        if (kind not in oem_forecast.KINDS or state not in oem_forecast.RESULTS
+                or oem_sitemaps.product(brand,url)!=url or url in seen or (state=="page")!=(url in fetched)):
+            raise ValueError("unbound discovery trial")
+        sources[kind]+=1
+        states[state]+=1
+        seen.add(url)
+    return dict(result, attempted=len(seen), html=states["page"], origins=dict(sources), outcomes=dict(states))
+
+
 def unpack(data, period, producer, now=None):
     """Check every document against the same finite allowlist as the collector."""
     now = now or datetime.now(timezone.utc)
@@ -45,8 +78,10 @@ def unpack(data, period, producer, now=None):
             or not re.fullmatch(r"[0-9]{8}",period) or data.get("producer") != producer
             or not re.fullmatch("[0-9a-f]{40}",producer)
             or len(json.dumps(data,**ENCODING).encode()) > BUNDLE_LIMIT
-            or not isinstance(data.get("pages"),list) or len(data["pages"]) > LIMIT):
+            or not isinstance(data.get("pages"),list) or len(data["pages"]) > LIMIT + oem_forecast.EXTRA):
         raise ValueError("invalid manufacturer bundle")
+    if len(data["pages"]) > LIMIT + discovery_stats(data).get("html", 0):
+        raise ValueError("unaccounted manufacturer pages")
     if "pc_supplement" in data:
         from scripts.pc_inspection import verify
         verify(data["pc_supplement"], period, now)
@@ -109,6 +144,8 @@ def enrich(payload, bundle, period, producer):
     stats = apply_columns(payload,cols)
     report = dict(period=period, digest=digest(json.dumps(bundle,**ENCODING).encode()),
                   pages=len(bundle["pages"]), columns=len(cols), **stats)
+    if "discovery" in bundle:
+        report["discovery"] = discovery_stats(bundle)
     if "baseline" in bundle:
         report["source_release"] = bundle["baseline"]
     brands = defaultdict(list)
@@ -123,7 +160,7 @@ def enrich(payload, bundle, period, producer):
     for brand, metrics in report["brands"].items():
         outcomes = bundle.get("outcomes",{}).get(brand,{})
         metrics["attempted"] = sum(int(v) for k,v in outcomes.items()
-                                  if k=="attempted" and type(v) is int and 0<=v<=LIMIT)
+                                  if k=="attempted" and type(v) is int and 0<=v<=LIMIT+oem_forecast.EXTRA)
         metrics["reason"] = (
             "暂无官网适配" if not metrics["supported"] else
             "未读取有效页面" if not metrics["pages"] and metrics["attempted"] else
