@@ -31,9 +31,12 @@
         </div>
         <div class="hero-stats" aria-label="数据概览">
           <div><strong id="total-count">—</strong><span>已发布配置</span></div>
+          <div><strong id="single-count">—</strong><span>单源链接</span></div>
           <div><strong id="multi-count">—</strong><span>多源链接</span></div>
           <div><strong id="verified-count">—</strong><span>参数互证</span></div>
-          <div><strong id="official-count">—</strong><span>官网核验</span></div>
+          <div><strong id="conflict-count">—</strong><span>待核配置</span></div>
+          <div><strong id="maker-count">—</strong><span>厂商核对</span></div>
+          <div><strong id="official-count">—</strong><span>官网键盘</span></div>
           <div><strong id="source-count">—</strong><span>数据来源</span></div>
         </div>
       </section>
@@ -74,7 +77,7 @@
               <label>硬盘<select data-core="storage"></select></label>
               <label>常规亮度 · 含未知<select data-core="brightness"></select></label>
               <label>预算<select data-core="price"></select></label>
-              <label class="check-row"><input type="checkbox" data-core="multiOnly">仅多源链接</label>
+              <label>商品链接<select data-core="multiOnly"></select></label>
             </div>
           </section>
           <section class="common-filters" aria-labelledby="common-title">
@@ -122,6 +125,12 @@
           <div id="active-filters" aria-label="已选条件"></div>
           <div class="result-context">
             <span id="quote-coverage" aria-live="polite"></span>
+            <details class="evidence-summary">
+              <summary id="evidence-coverage" aria-live="polite"></summary>
+              <p id="conflict-coverage"></p>
+              <p>以上均按筛选结果中的配置计数。同一配置可能涉及多类分歧。单源指仅有一个平台的商品链接。每项参数仅统计有观测日期、能追溯到本商品的平台。历史合并值不另算平台。</p>
+              <p>厂商核对仅统计近 90 天有具体配置核验记录的机型，包含核对一致和仍有分歧两种结果。系列资料和官网键盘证明单独列示。</p>
+            </details>
             <label class="check-row" id="empty-columns"><input type="checkbox" id="show-empty">显示空列 <span id="empty-count"></span></label>
           </div>
           <div id="status" class="status" role="status">正在加载最新发布数据…</div>

@@ -21,7 +21,7 @@ def check():
 
     def run(code):
         script = prelude + source.replace("  load();", code)
-        subprocess.run(["node", "-"], input=script.encode(), check=True, timeout=10)
+        subprocess.run(["node", "--unhandled-rejections=strict", "-"], input=script.encode(), check=True, timeout=10)
     return run
 
 
@@ -105,4 +105,116 @@ def test_series_empty_columns_and_scoped_reset(check):
     assert.deepEqual(inputs.map(i=>i.value),['dedicated',7000,'','recent']);
     resetFilters(true);
     assert.deepEqual(inputs.map(i=>i.value),['integrated','','','recent']);
+    """)
+
+
+def test_independent_listing_and_field_sources(check):
+    check("""
+    const zol='https://detail.zol.com.cn/notebook/index123.shtml', pc='https://product.pconline.com.cn/asus/456.html';
+    const key='https://product.pconline.com.cn/notebook/asus/456.html';
+    const a={atomic_source_names:['ZOL','ZOL'],source_urls:{ZOL:zol}};
+    const b={atomic_source_names:['ZOL','PConline'],source_urls:{ZOL:zol,PConline:key}};
+    const missing={atomic_source_names:['PConline'],source_urls:{PConline:pc}};
+    renderResults = updateActiveFilterCount = () => {};
+    state.items=[a,b,missing];
+    state.hardware=state.items.map(hardwareChoices);
+    for (const [mode,expected] of [['single',[a]],['multi',[b]],[true,[b]],['',[a,b,missing]]]) {
+      state.filters={search:'', multiOnly:mode};
+      applyFilters();
+      assert.deepEqual(state.filtered,expected);
+    }
+    const checked_at='2026-12-12T00:00:00+00:00';
+    const x={source:'ZOL',url:zol,checked_at}, y={source:'PConline',url:key,checked_at};
+    const historic={source:'历史合并记录',url:zol,checked_at};
+    assert.equal(traceCount(b,[historic,{source:'ZOL',url:key}]),0);
+    assert.equal(traceCount(b,[x,x,historic,{...y,url:key.replace('456','789')}]),1);
+    assert.equal(traceCount(b,[x,y,historic]),2);
+    const insecure=key.replace('https:', 'http:');
+    const httpRow={...b,source_urls:{ZOL:zol,PConline:insecure}};
+    assert.equal(linkCount(httpRow),1);
+    assert.equal(traceCount(httpRow,[x,{...y,url:insecure}]),1);
+    assert.equal(traceCount(b,[{...x,checked_at:null},{...y,checked_at:'2026-12'}]),0);
+    assert.equal(traceCount(a,[x,y]),1);
+    for (const kind of ['cross_source','within_source','historical','uncertain']) {
+      const row={...b,weight_kg:2.3,conflicts:{weight_kg:'版本待核'},conflict_kinds:{weight_kg:kind},
+        field_evidence:{weight_kg:[x,x,historic]}, comparison_notes:{weight_kg:'条件不同 <script>'}};
+      assert(commonMatches(row,{conflictKind:kind,proof:'conflict'}));
+      assert(!commonMatches(row,{conflictKind:kind==='historical'?'uncertain':'historical'}));
+      const html=fieldDetails(row);
+      assert(html.includes(disputeLabels[kind]) && html.includes('1 个可追溯平台'));
+      assert(html.includes('采用 2.3') && html.includes('条件不同 &lt;script&gt;'));
+    }
+    assert(commonMatches({gpu_conflict:true},{conflictKind:'uncertain'}));
+    assert(!commonMatches({comparison_notes:{screen_type:'可兼容'}},{proof:'conflict'}));
+    """)
+
+
+def test_official_matching_retains_disagreements_without_promoting_family_or_stale_claims(check):
+    check(r"""
+    (async () => {
+    const url='https://www.asus.com.cn/laptops/test/techspec/';
+    const fact={url,model:'样机 <em>',scope:'sku',status:'disagrees',value:2.3,
+      raw:'<img onerror=run()>2.3kg',note:'& 核对',sha256:'a'.repeat(64),checked_at:'2026-12-23T00:00:00Z'};
+    const row={brand:"华硕",title:"测试配置",screen_size:18,weight_kg:2.2,
+        manufacturer_evidence:{weight_kg:fact},conflicts:{weight_kg:'两项不同'}};
+    const {createHash,webcrypto}=require('node:crypto');
+    if(!globalThis.crypto) globalThis.crypto=webcrypto;
+    const bind = item => createHash("sha256").update("[" + identityParts(item)
+      .map((v,i)=>i===8?"18.0":JSON.stringify(v)).join(", ") + "]").digest("hex");
+    fact.binding=bind(row);
+    const wrong={...row,title:"另一配置"};
+    await bindManufacturerEvidence([row,wrong]);
+    assert(!commonMatches(wrong,{maker:"exact"}));
+    assert(!makerStatus({...fact,binding:undefined},row));
+    assert(!makerStatus({...fact,sha256:1234},row));
+    assert(!makerStatus({...fact,url:"https://www.honor.com/cn/laptops/"},row));
+    assert(!makerStatus({...fact,binding:"f".repeat(64)},row));
+    assert(!commonMatches(row,{proof:'official'}) && !commonMatches(row,{proof:'verified'}));
+    assert(commonMatches(row,{maker:'exact'}) && commonMatches(row,{maker:'disagrees'}));
+    assert(!commonMatches(row,{maker:'confirmed'}));
+    assert.equal(makerStatus({...fact,status:'confirmed'},row),'confirmed');
+    assert.equal(makerStatus({...fact,status:'ambiguous'},row),'ambiguous');
+    assert.equal(makerStatus({...fact,scope:'series'},row),'family_only');
+    for (const host of ['mall.mechrevo.com','s.lenovo.com.cn','mactivity.lenovo.com.cn','psref.lenovo.com','mitem.lenovo.com.cn']) {
+      const branded={...row,brand:host.startsWith('mall.')?'机械革命':'ThinkPad'};
+      await bindManufacturerEvidence([branded]);
+      const other={...fact,url:'https://'+host+'/products/specs',binding:bind(branded)};
+      assert.equal(makerStatus(other,branded),'disagrees');
+      assert.equal(makerStatus(other,row),'');
+    }
+    const rog={...row,brand:"ROG"};
+    await bindManufacturerEvidence([rog]);
+    assert.equal(makerStatus({...fact,binding:bind(rog)},rog),'disagrees');
+    const slug='ghp_'+'x'.repeat(28);
+    for(const path of ['/','//','/./','/laptops/../','/token=HIDDEN/laptops','/a\x01b','/a\n',
+      '/a?sessionid=HIDDEN','/session/HIDDEN','/a/%2574oken','/'+slug+'/specs','/a#HIDDEN']){
+      assert(!makerStatus({...fact,url:'https://www.asus.com.cn'+path},row));
+      assert.equal(evidenceLink('https://item.jd.com'+path,'查看'),'查看');
+    }
+    const leak='https://product.pconline.com.cn/notebook/'+slug+'/123.html';
+    assert.equal(listingUrl({source_url:leak},'PConline'),'');
+    assert.equal(publicHost('https://www.acer.com.cn/product.html?productid=123abc'),'www.acer.com.cn');
+    assert(!publicHost('https://www.acer.com.cn/product.html?productid=123abc&sid=HIDDEN'));
+    const stale={...fact,checked_at:'2026-09-25T23:59:59Z'};
+    assert.equal(makerStatus(stale,row),'expired');
+    assert.equal(makerStatus({...fact,checked_at:'2026-09-26T00:00:00Z'},row),'disagrees');
+    for(const patch of [{scope:'series'}, {status:'family_only'}, {status:'ambiguous'},stale,{sha256:'a'},
+                        {scope:'model'},{raw:''},{model:''},{value:null},{checked_at:'2026-11-31T00:00:00Z'},
+                        {checked_at:'2026-12-26T00:00:00Z'},{checked_at:'2026-12-01'}]){
+      assert(!["confirmed","disagrees"].includes(makerStatus({...fact,...patch},row)));
+    }
+    for (const unsafe of ['https://www.asus.com.cn.evil.test/a','http://www.asus.com.cn/a','javascript:alert(1)',
+      'https://www.asus.com.cn@evil.test/a','https://www.asus.com.cn:9443/a','https://evil.test/https://www.asus.com.cn/a',
+      'https://www.asus.com.cn/a"onclick=x','https://www.asus.com.cn\\@evil.test/a']){
+      assert.equal(makerDetail({...fact,url:unsafe},row),"");
+    }
+    state.skuIds.set(row, 0); state.expandedSkus.add(0);
+    for (const content of [rowTemplate(row),cardTemplate(row)]) {
+      assert(content.includes('采用 2.2') && content.includes('与官网有分歧 · 2.3') && content.includes('官网有分歧'));
+      assert(content.includes('href="'+url+'" target="_blank" rel="noopener noreferrer"'));
+      assert(content.includes('样机 &lt;em&gt;') && content.includes('&lt;img') && !content.includes('<img'));
+      assert(content.includes('&amp; 核对') && content.includes('2026-12-23') && !content.includes('官网键盘核验'));
+    }
+    row.title='改变后的配置'; assert(!makerStatus(fact,row));
+    })();
     """)

@@ -60,8 +60,19 @@
     return offersFor(item).find(row => mode !== "recent" || recent(row));
   }
   const quote = item => selectedOffer(item)?.price;
+  // Mirror audit_catalog_coverage.public_url. Parse the raw string before a
+  // browser can normalize paths, remove controls or decode a query.
+  const publicPath = /^https:\/\/([a-z0-9.-]+)(?:\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+\/?$/;
+  const acerPage = /^https:\/\/(www\.acer\.com\.cn)\/[a-z_]+\.html\?(?:parentid=[0-9]+|productid=[0-9a-f]{6})$/;
+  const privatePath = /(?:^|[/_.-])(?:home|root|users|password|secret|auth|api[_-]?key|signature|cookie|session(?:[_-]?id)?|sid|token|bearer)(?:[/_.-]|$)|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AIza|[rs]k_live_|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:^|[/_.-])sk-[a-z0-9_-]{20}/i;
+  function publicHost(url) {
+    if (typeof url !== "string" || url.length > 1000 || privatePath.test(url)) return "";
+    return (publicPath.exec(url) || acerPage.exec(url))?.[1] || "";
+  }
+  const evidenceHosts = new Set(["product.pconline.com.cn","detail.zol.com.cn","item.jd.com",
+    "www.machenike.com","www.hpstore.cn","www.mechrevo.com"]);
   function evidenceLink(url, label) {
-    const safe = typeof url === "string" && /^https:\/\/(?:product\.pconline\.com\.cn|detail\.zol\.com\.cn|item\.jd\.com|www\.machenike\.com|www\.hpstore\.cn|www\.mechrevo\.com)\/[^\s\\]*$/i.test(url);
+    const safe = evidenceHosts.has(publicHost(url));
     return safe ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)} ↗</a>` : escapeHtml(label);
   }
   function observationDate(value) {
@@ -109,7 +120,9 @@
       '<label class="field">接口关键词<input data-filter="portText" type="search" placeholder="USB / HDMI"></label>',
     price: () => rangeField("priceMin", "priceMax", "价格区间", "¥"),
     brand: () => selectField("brand", "品牌", [["", "全部"]]),
-    multi_source: () => checkField("multiOnly", "仅多源商品链接", false),
+    multi_source: () => selectField("multiOnly", "商品链接", [
+      ["", "不限"], ["single", "仅单源链接"], ["multi", "仅多源链接"],
+    ]),
   };
 
   function selectField(key, label, options) {
@@ -144,10 +157,6 @@
     </div><small role="alert"></small></div>`;
   }
 
-  function checkField(key, label, checked) {
-    return `<label class="check-row"><input data-filter="${key}" type="checkbox" ${checked ? "checked" : ""}>${label}</label>`;
-  }
-
   const listingPatterns = {
     ZOL: /^https?:\/\/detail\.zol\.com\.cn\/notebook\/index\d+\.shtml$/i,
     PConline: /^https?:\/\/product\.pconline\.com\.cn\/notebook\/[\w-]+\/\d+\.html$/i,
@@ -158,19 +167,105 @@
   function listingUrl(item, source) {
     const pattern = Object.hasOwn(listingPatterns, source) && listingPatterns[source];
     const url = item.source_urls?.[source] || item.source_url;
-    return pattern && typeof url === "string" && pattern.test(url) ? url : "";
+    return pattern && publicHost(url) && pattern.test(url) ? url : "";
   }
 
-  const multiLinked = item => new Set((item.atomic_source_names || []).filter(s => listingUrl(item, s))).size >= 2;
+  const linkCount = item => new Set((item.atomic_source_names || []).map(s => listingUrl(item, s)).filter(Boolean)).size;
+  const multiLinked = item => linkCount(item) >= 2;
   const official = item => item.official_verified === true || (item.keyboard_fact_sources || []).some(s => typeof s === "string" && s.trim());
   const gpuConflict = item => item.gpu_conflict === true || item.dedicated_gpu_state === "conflict" ||
     Boolean(item.conflicts?.gpu || item.conflicts?.dedicated_gpu);
   const disputed = item => gpuConflict(item) || Object.keys(item.conflicts || {}).length > 0;
 
+  const disputeLabels = {
+    cross_source: "跨平台分歧", within_source: "同一平台矛盾", historical: "涉及历史记录", uncertain: "口径待确认",
+  };
+  function pendingFields(item) {
+    const keys = Object.keys(item.conflicts || {});
+    if (gpuConflict(item) && !keys.includes("gpu") && !keys.includes("dedicated_gpu")) keys.push("gpu");
+    return keys;
+  }
+  function disputeKind(item, key) {
+    const kind = item.conflict_kinds?.[key];
+    return Object.hasOwn(disputeLabels, kind) ? kind : "uncertain";
+  }
+  function observationTime(value) {
+    if (typeof value !== "string" ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return NaN;
+    const time = Date.parse(value);
+    const date = value.slice(0, 10);
+    return Number.isFinite(time) && new Date(date).toISOString().startsWith(date) ? time : NaN;
+  }
+  function traceCount(item, rows) {
+    // A historical aggregate with a borrowed URL cannot vouch for a platform.
+    const bound = rows.filter(o => item.atomic_source_names?.includes(o.source) && Number.isFinite(observationTime(o.checked_at)) &&
+      typeof o.url === "string" && o.url.startsWith("https://") && item.source_urls?.[o.source] === o.url && listingUrl(item, o.source));
+    return new Set(bound.map(o => o.source)).size;
+  }
+
+  const lenovoHosts = ["psref.lenovo.com", "think.lenovo.com.cn", "www.lenovo.com.cn",
+    "s.lenovo.com.cn", "mactivity.lenovo.com.cn", "mitem.lenovo.com.cn"];
+  const makerHosts = new Map([
+    ["华硕", ["www.asus.com.cn"]], ["ROG", ["www.asus.com.cn"]],
+    ["荣耀", ["www.honor.com"]], ["神舟", ["www.hasee.com", "www.hasee.net"]],
+    ["宏碁", ["www.acer.com.cn", "www.acer.com"]],
+    ["机械革命", ["www.mechrevo.com", "mall.mechrevo.com"]],
+    ["联想",lenovoHosts], ["ThinkPad",lenovoHosts], ["ThinkBook",lenovoHosts],
+  ]);
+  const identityFields = ["brand","title","source_url","cpu","gpu","dedicated_gpu",
+    "memory_gb","storage_gb","screen_size","resolution","refresh_rate"];
+  const verifiedBindings = new WeakMap();
+  const identityParts = item => identityFields.map(key => item[key] ?? null);
+  async function bindManufacturerEvidence(items) {
+    // json.dumps represents an integral float as 18.0. JSON.parse has
+    // already lost that distinction, so try both spellings for four numbers.
+    if (!globalThis.crypto?.subtle) return;
+    const numbers = new Set(["memory_gb","storage_gb","screen_size","refresh_rate"]);
+    await Promise.all(items.filter(i => i.manufacturer_evidence).map(async item => {
+      const fields = identityParts(item);
+      if (!fields.every(v => v === null || ["string","number","boolean"].includes(typeof v))) return;
+      let candidates = [""];
+      for (const [i,v] of fields.entries()) {
+        const forms = [JSON.stringify(v)];
+        if (numbers.has(identityFields[i]) && Number.isSafeInteger(v)) forms.push(String(v) + ".0");
+        candidates = candidates.flatMap(prefix => forms.map(f => prefix + (i ? ", " : "") + f));
+      }
+      const hashes = await Promise.all(candidates.map(async s => {
+        const bytes = new TextEncoder().encode("[" + s + "]");
+        const hash = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256",bytes));
+        return Array.from(hash,b => b.toString(16).padStart(2,"0")).join("");
+      }));
+      verifiedBindings.set(item, {fields:JSON.stringify(fields), hashes:new Set(hashes)});
+    }));
+  }
+
+  const makerLabels = {
+    confirmed: "官网核对一致", disagrees: "与官网有分歧", family_only: "仅有系列资料",
+    ambiguous: "官网配置待确认", expired: "官网资料已过期",
+  };
+  function makerStatus(fact, item) {
+    const proof = verifiedBindings.get(item);
+    if (!proof || !proof.hashes.has(fact?.binding) || proof.fields !== JSON.stringify(identityParts(item))) return "";
+    if (!makerHosts.get(item.brand)?.includes(publicHost(fact.url)) ||
+        typeof fact.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(fact.sha256) ||
+        !["sku", "series"].includes(fact.scope) || !["confirmed", "disagrees", "family_only", "ambiguous"].includes(fact.status) ||
+        ![fact.model, fact.raw].every(v => typeof v === "string" && v.trim())) return "";
+    const age = Date.now() - observationTime(fact.checked_at);
+    if (!Number.isFinite(age) || age < 0) return "";
+    if (age > 90 * 86400000) return "expired";
+    if (fact.status === "ambiguous") return "ambiguous";
+    if (fact.scope === "series" || fact.status === "family_only") return "family_only";
+    return Number.isFinite(fact.value) || (typeof fact.value === "string" && fact.value.trim()) ? fact.status : "";
+  }
+  const makerStates = item => new Set(Object.values(item.manufacturer_evidence || {}).map(fact => makerStatus(fact,item)).filter(Boolean));
+  const exactCheck = states => states.has("confirmed") || states.has("disagrees");
+
   const yesNo = [["", "不限"], ["yes", "支持"], ["no", "不支持"], ["unknown", "未标明"]];
   const common = {
     priceMode: ["报价时效", [["", "包含历史价"], ["recent", "仅近 30 天"], ["missing", "仅无报价"]]],
-    proof: ["来源核验", [["", "不限"], ["verified", "多源参数互证"], ["official", "官网核验"], ["conflict", "参数待核"]]],
+    proof: ["来源核验", [["", "不限"], ["verified", "多源参数互证"], ["official", "官网键盘核验"], ["conflict", "参数待核"]]],
+    conflictKind: ["待核类型", [["", "不限"], ...Object.entries(disputeLabels)]],
+    maker: ["厂商参数", [["", "不限"], ["exact", "已核对具体配置"], ...Object.entries(makerLabels)]],
     hdr_brightness: ["HDR 峰值", [["", "不限"], ["400", "≥ 400 nit"], ["600", "≥ 600 nit"], ["1000", "≥ 1000 nit"]]],
     thunderbolt_version: ["雷电版本", [["", "不限"], ["4", "雷电 4"], ["5", "雷电 5"]]],
     usb4: ["USB4", yesNo], usb_pd: ["USB PD 供电", yesNo], video_output: ["视频输出", yesNo],
@@ -184,6 +279,11 @@
         (f.priceMode === "missing" && offersFor(item).length)) return false;
     if ((f.proof === "verified" && item.multi_verified !== true) || (f.proof === "official" && !official(item)) ||
         (f.proof === "conflict" && !disputed(item))) return false;
+    if (f.conflictKind && !pendingFields(item).some(key => disputeKind(item, key) === f.conflictKind)) return false;
+    if (f.maker) {
+      const states = makerStates(item);
+      if (f.maker === "exact" ? !exactCheck(states) : !states.has(f.maker)) return false;
+    }
     if (f.thunderbolt_version && String(item.thunderbolt_version) !== f.thunderbolt_version) return false;
     for (const key of ["usb4", "usb_pd", "video_output", "memory_expandable"]) {
       const value = item[key] === true ? "yes" : item[key] === false ? "no" : "unknown";
@@ -237,28 +337,49 @@
     return String(value ?? "").trim() || "未确认";
   }
 
+  function makerDetail(fact, item) {
+    const status = makerStatus(fact,item);
+    if (!status) return "";
+    const source = `<a href="${escapeHtml(fact.url)}" target="_blank" rel="noopener noreferrer">厂商官网 ↗</a>`;
+    const model = `${escapeHtml(fact.model)} · ${observationDate(fact.checked_at)}`;
+    const reading = fact.value == null ? "" : " · " + escapeHtml(factText(fact.value));
+    return `<li class="maker-reading ${status}"><strong>${makerLabels[status]}${reading}</strong>
+      <span>${source} · ${model}</span><span>原文　${escapeHtml(fact.raw)}</span>
+      ${fact.note ? `<span>${escapeHtml(fact.note)}</span>` : ""}</li>`;
+  }
+
   function fieldDetails(item) {
     const observations = item.field_evidence || {};
-    const conflicts = { ...item.conflicts };
-    if (gpuConflict(item) && !conflicts.gpu && !conflicts.dedicated_gpu) conflicts.gpu = "显卡信息不一致";
-    const fields = new Set([...Object.keys(conflicts), ...Object.keys(observations)]);
+    const pending = new Set(pendingFields(item));
+    const maker = item.manufacturer_evidence || {};
+    const fields = new Set([...pending, ...Object.keys(maker).filter(key => makerStatus(maker[key],item)),
+      ...Object.keys(item.comparison_notes || {}), ...Object.keys(observations)]);
     for (const key of ["numeric_keypad", "keyboard_backlight", "cpu", "gpu"]) {
       if (item.evidence?.[key] || item.evidence?.[key + "_fact"]) fields.add(key);
     }
     if (!fields.size) return "";
     const rows = [...fields].map(key => {
-      const notes = (observations[key] || []).map(o => {
+      const readings = Array.isArray(observations[key]) ? observations[key] : [];
+      const notes = readings.map(o => {
         const date = o.checked_at ? " · " + observationDate(o.checked_at) : "";
-        return `<li>${evidenceLink(o.url, (o.source || "来源") + date)}　${escapeHtml(factText(o.raw || o.value))}</li>`;
+        const reading = o.raw && o.raw !== o.value ? factText(o.value) + " · " + factText(o.raw) : factText(o.value ?? o.raw);
+        return `<li>${evidenceLink(o.url, (o.source || "来源") + date)}　${escapeHtml(reading)}</li>`;
       });
       if (!notes.length && item.evidence?.[key]) notes.push(`<li>原文　${escapeHtml(factText(item.evidence[key]))}</li>`);
       const fact = item.evidence?.[key + "_fact"];
-      if (fact && !observations[key]?.some(o => o.source === "品牌官网")) {
+      if (fact && !readings.some(o => o.source === "品牌官网")) {
         notes.push(`<li>${evidenceLink(item.evidence[key + "_fact_url"], "官网")}　${escapeHtml(fact)}</li>`);
       }
-      const warning = conflicts[key] ? `<span class="conflict">待核 · ${escapeHtml(conflicts[key])}</span> ` : "";
+      const reason = item.conflicts?.[key] || "显卡信息不一致";
+      const warning = pending.has(key) ? `<span class="conflict">${disputeLabels[disputeKind(item, key)]} · 待核</span>
+        <span class="proof-note">${escapeHtml(reason)}</span>` : "";
+      const comparison = item.comparison_notes?.[key];
       const value = item[key] == null ? "未确认" : "采用 " + escapeHtml(factText(item[key]));
-      return `<div><dt>${escapeHtml(fieldLabel(key))}</dt><dd>${warning}${value}<ul>${notes.join("")}</ul></dd></div>`;
+      const n = traceCount(item, readings);
+      return `<div><dt>${escapeHtml(fieldLabel(key))}<small>${n} 个可追溯平台</small></dt>
+        <dd>${warning}${value}
+        ${comparison ? `<span class="proof-note">${escapeHtml(comparison)}</span>` : ""}
+        <ul>${makerDetail(maker[key],item)}${notes.join("")}</ul></dd></div>`;
     });
     return `<dl class="field-proof">${rows.join("")}</dl>`;
   }
@@ -291,7 +412,11 @@
       ["背光", ""],
     ];
     if (item.multi_verified === true) values.push(["参数互证", "verified"]);
-    if (official(item)) values.push(["官网核验", "verified"]);
+    if (official(item)) values.push(["官网键盘核验", "verified"]);
+    const states = makerStates(item);
+    if (states.has("disagrees")) values.push(["官网有分歧", "conflict"]);
+    else if (states.has("confirmed")) values.push(["官网参数吻合", "verified"]);
+    else if (states.size) values.push([makerLabels[states.values().next().value], ""]);
     if (disputed(item) && !gpuConflict(item)) values.push(["参数待核", "conflict"]);
     return `<div class="tag-row">${values.map(([text, kind]) =>
       `<span class="tag ${kind}">${text}</span>`).join("")}</div>`;
@@ -474,7 +599,7 @@
     }).join("");
 
     for (const [key, [label, options]] of Object.entries(common)) {
-      const target = ["priceMode", "proof", "hdr_brightness"].includes(key) ? "#common-fields" : "#expansion-fields";
+      const target = ["priceMode", "proof", "conflictKind", "maker", "hdr_brightness"].includes(key) ? "#common-fields" : "#expansion-fields";
       $(target).insertAdjacentHTML("beforeend", selectField(key, label, options));
     }
     fillSelect("brand", state.items.map(item => item.brand));
@@ -543,6 +668,8 @@
     price: "来源报价 (元)", historical_price: "历史报价 (元)", currency: "货币",
     ...Object.fromEntries(Object.entries(common).map(([key, [label]]) => [key, label])),
     series_key: "系列标识", series_name: "系列名称", offers: "分来源报价", kind: "报价类型",
+    conflict_kinds: "待核类型", comparison_notes: "对照说明", manufacturer_evidence: "厂商参数",
+    scope: "适用范围", status: "核验状态", note: "说明", sha256: "内容摘要",
     field_evidence: "分来源参数", conflicts: "待核原因", multi_verified: "多源参数互证",
     gpu_conflict: "显卡冲突", official_verified: "官网核验", value: "参数值", raw: "来源原文",
     price_checked_at: "核价时间", price_url: "报价链接", source: "来源", source_count: "来源数",
@@ -719,7 +846,7 @@
         const value = field === "price" ? quote(item) : field === "brightness" ? brightnessValue(item[field]) : item[field];
         if (!inRange(value, f[key + "Min"], f[key + "Max"], key === "brightness")) return false;
       }
-      if (f.multiOnly && !multiLinked(item)) return false;
+      if (f.multiOnly && (f.multiOnly === "single" ? linkCount(item) !== 1 : !multiLinked(item))) return false;
       if (!commonMatches(item, f)) return false;
       return state.rules.every(rule => matchesRule(item, rule));
     });
@@ -855,6 +982,11 @@
     const prices = state.filtered.map(item => selectedOffer(item)).filter(Boolean);
     const fresh = prices.filter(row => recent(row)).length;
     $("#quote-coverage").textContent = `近 30 天 ${fresh} · 历史报价 ${prices.length - fresh} · 暂无报价 ${state.filtered.length - prices.length}`;
+    const selected = state.filtered;
+    $("#evidence-coverage").textContent = `单源 ${selected.filter(i => linkCount(i) === 1).length} · 待核 ${selected.filter(disputed).length} · 厂商核对 ${selected.filter(i => exactCheck(makerStates(i))).length}`;
+    const kinds = selected.map(i => new Set(pendingFields(i).map(key => disputeKind(i, key))));
+    $("#conflict-coverage").textContent = Object.entries(disputeLabels)
+      .map(([key, name]) => name + " " + kinds.filter(set => set.has(key)).length).join(" · ");
     syncColumns();
     $("#card-view").innerHTML = groups.map((g, gi) => {
       const expanded = state.expandedSeries.has(g.key);
@@ -889,7 +1021,7 @@
       if (f[key]) chips.push([key, $(`[data-filter="${key}"]`).selectedOptions[0].textContent]);
     }
     if (f.search.trim()) chips.push(["search", f.search.trim()]);
-    if (f.multiOnly) chips.push(["multiOnly", "仅多源链接"]);
+    if (f.multiOnly) chips.push(["multiOnly", f.multiOnly === "single" ? "仅单源链接" : "仅多源链接"]);
     for (const [key, [name]] of Object.entries(common)) {
       if (f[key]) chips.push([key, name + " · " + filterInput(key).selectedOptions[0].textContent]);
     }
@@ -1206,10 +1338,15 @@
       const payload = await dataResponse.json();
       state.config = await configResponse.json();
       state.items = Array.isArray(payload.items) ? payload.items : [];
+      // Suppress failed official checks without blocking the catalogue.
+      await bindManufacturerEvidence(state.items).catch(() => {});
       state.items.forEach((item, index) => state.skuIds.set(item, index));
       state.hardware = state.items.map(hardwareChoices);
       renderFilterGroups();
       $("#total-count").textContent = state.items.length;
+      $("#single-count").textContent = state.items.filter(item => linkCount(item) === 1).length;
+      $("#conflict-count").textContent = state.items.filter(disputed).length;
+      $("#maker-count").textContent = state.items.filter(item => exactCheck(makerStates(item))).length;
       $("#multi-count").textContent = state.items.filter(multiLinked).length;
       $("#verified-count").textContent = state.items.filter(item => item.multi_verified === true).length;
       $("#official-count").textContent = state.items.filter(official).length;
