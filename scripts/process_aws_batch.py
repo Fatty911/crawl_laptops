@@ -142,6 +142,24 @@ def process_gap(batch, origin, directory, frontend, prior):
     stage(batch, origin, output, frontend, prior.get("zolCheckpoint"))
 
 
+def replay_brand_pairs(payload, batch):
+    """Replay only missing bilingual peers from this exact, already verified AWS batch."""
+    if batch.get("kind") != "gap" or not batch["sources"].get("PConline"):
+        return
+    # A separate view keeps the sealed campaign's counts and receipt untouched.
+    view = dict(items=payload["items"], sources=payload["sources"])
+    subset = dict(kind="gap", period=batch["period"], sources={"PConline": batch["sources"]["PConline"]})
+    stats = attach_links(view, subset, replay_brand_pairs=True)
+    if stats["added_links"]:
+        payload["sources"] = view["sources"]
+        pipeline = payload.setdefault("pipeline", {})
+        if "gap" in pipeline:
+            pipeline["previous_gap"] = pipeline.pop("gap")
+        pipeline["pc_brand_replay"] = dict(period=batch["period"], sha256=payload["aws"]["sha256"],
+                                           added=stats["added_links"]["PConline"],
+                                           before=stats["multi_before"], after=stats["multi_after"])
+
+
 def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag, *, manufacturer=None):
     """Use the verified AWS observation for a reviewed correction without advancing the crawl."""
     payload = json.loads(BASE.read_bytes())
@@ -162,6 +180,7 @@ def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag, 
                 raise ValueError("unproven loss of a published configuration")
         (directory / "recheck.json").write_text(json.dumps(quarantine), encoding="utf-8")
         print("withdrawn keyboard evidence", len(quarantine), flush=True)
+    replay_brand_pairs(checked, batch)
     checked["generated_at"] = datetime.now(timezone.utc).isoformat()
     checked["pipeline"]["reprocessed_from"] = baseline_tag
     source = directory / "reprocessed.json"
@@ -212,7 +231,8 @@ def main():
             # stage() revalidates the original snapshot and audits the refreshed data.
             if os.getenv("REPROCESS_LISTINGS") == "true":
                 from scripts.oem_refresh import receive as receive_inspection
-                inspection = receive_inspection(api, directory, baseline_tag, prior["latestSha256"])
+                inspection = receive_inspection(api, directory, baseline_tag, prior["latestSha256"],
+                                                published=BASE.read_bytes())
                 site = reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag,
                                           manufacturer=inspection)
             else:

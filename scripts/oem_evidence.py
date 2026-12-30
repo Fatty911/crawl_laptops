@@ -113,6 +113,51 @@ def _level(item, col, spec):
     return "sku"
 
 
+def _store_sources(fact, now):
+    """All three independent page roles must be present and current."""
+    if (not allowed("荣耀", fact.get("shop_url")) or "/cn/shop/product/" not in fact["shop_url"]
+            or not allowed("荣耀", fact.get("url")) or not fact["url"].endswith("/spec/")
+            or fact.get("directory_url") != SEEDS["荣耀"][0] or not isinstance(fact.get("sku_id"), str)
+            or not re.fullmatch(r"[1-9][0-9]{5,18}", fact["sku_id"])):
+        return False
+    for role in ("shop_", "directory_", ""):
+        stamp = fact.get(role+"checked_at")
+        if (not isinstance(stamp, str)
+                or not re.fullmatch("[0-9a-f]{64}", str(fact.get(role+"sha256") or ""))):
+            return False
+        try:
+            if not timedelta(0) <= now - datetime.fromisoformat(stamp) <= MAX_AGE:
+                return False
+        except (ValueError, TypeError):
+            return False
+    return True
+
+
+def _store_weight(item, col, spec, now):
+    """After _level matched, allow only weight tied to a single sold finish.
+
+    The store specifies the hardware and colour. The spec sheet explicitly
+    associates this finish with a weight, independently of refresh modes.
+    """
+    if (col["brand"] != "荣耀" or not _store_sources(col, now) or not oem_catalogs.finish_weight(col)
+            or any(len(values) != 1 for key, values in spec.items() if key != "refresh_rate")
+            or item.get("refresh_rate") not in spec["refresh_rate"]):
+        return False
+    raw = item.get("evidence") or {}
+    title = _text(item["title"])
+    # Require a single complete configuration and a final, literal colour token.
+    suffix = re.fullmatch(r"[^()]+\(((?:Ultra|U)\s*[3579]\s*\d{3,5}H[XSK]?(?: Plus)?)"
+                          r"/(\d+GB)/(\d+[GT]B)/(RTX\s*\d{4}(?:\s*Ti)?)/([^/()]+)\)", title, re.I)
+    if (not suffix or suffix[5].strip() != col["variant"] or suffix.group(2, 3) != (col["memory"], col["storage"])
+            or any(not isinstance(raw.get(k), str) or raw[k] == item["title"]
+                   or re.search(r"选配|可选|或|[/|]", raw[k]) for k in ("cpu", "gpu"))
+            or _cpu(suffix[1]) not in spec["cpu"] or _cpu(raw["cpu"]) not in spec["cpu"]
+            or not _cpu(item.get("cpu")) or _cpu(item["cpu"])[:2] != _cpu(suffix[1])[:2]):
+        return False
+    return (set(gpu_models(suffix[4])) == spec["gpu"]
+            and set(gpu_models(raw.get("gpu"), integrated=False)) == spec["gpu"])
+
+
 def _read(key, raw):
     text = _text(raw)
     if not text or re.search(r"适配器|旅行重量|包装重量|选配|可选|不含电池",text):
@@ -146,7 +191,8 @@ def _compare_platforms(item, key, official):
 
 def _proof(col, key, raw, value, scope, status, note, item):
     out = {k:col[k] for k in ("model","url","checked_at","sha256","variant","sku_id",
-                              "shop_url","shop_sha256","directory_url","directory_sha256") if col.get(k)}
+                              "shop_url","shop_sha256","directory_url","directory_sha256",
+                              "shop_checked_at","directory_checked_at") if col.get(k)}
     if scope=="sku":
         same, other = _compare_platforms(item, key, value)
         if same:
@@ -171,6 +217,13 @@ def _retained(item, key, fact, now, cohort):
     except (KeyError,ValueError,TypeError):
         return False
     if fact["scope"]=="sku":
+        if item["brand"] == "荣耀":
+            finish = fact.get("variant")
+            if (key != "weight_kg" or not _store_sources(fact, now) or not isinstance(finish, str)
+                    or not finish or not _text(item["title"]).endswith("/" + finish + ")")
+                    or not fact["model"].endswith(" " + finish)
+                    or not re.match(re.escape(finish) + r"[：:]", fact["raw"])):
+                return False
         if (type(item.get(key)) not in (float,int) or type(fact.get("value")) not in (float,int)
                 or _read(key, fact["raw"]) != fact["value"]
                 or (fact["value"]==item[key]) != (fact["status"]=="confirmed")
@@ -203,7 +256,11 @@ def apply_columns(payload, columns, now=None):
         spec = _hardware(col)
         matched = [(item, level) for item in by_brand[brand] if (level:=_level(item,col,spec))]
         for item, level in matched:
-            claims[id(item)].append((col, "sku" if len(matched)==1 and level=="sku" else "series"))
+            if len(matched) != 1:
+                level = "series"
+            elif level == "series" and _store_weight(item, col, spec, now):
+                level = "weight"
+            claims[id(item)].append((col, level))
     totals = Counter()
     for item in payload["items"]:
         values = item.get("manufacturer_evidence",{})
@@ -223,6 +280,8 @@ def apply_columns(payload, columns, now=None):
                 continue
             unique = {v for _,_,v in observed}
             col,level,v = observed[0]
+            if level == "weight":
+                level = "sku" if key == "weight_kg" else "series"
             raw = col[raw_key][:500]
             if len(observed)!=len(readings) or len(unique)!=1:
                 level,status,v = "series","ambiguous",None
@@ -236,6 +295,8 @@ def apply_columns(payload, columns, now=None):
                     continue
                 status = "confirmed" if reading==v else "disagrees"
                 note = "官网配置列与当前值一致" if status=="confirmed" else "官网配置列与当前值不同"
+                if col.get("shop_url"):
+                    note += "。商城标配与配色唯一匹配，仅按官网该配色核对重量，未确认具体面板"
                 if "约" in raw:
                     note += "，官网为约数"
                 if key in item.get("conflicts",{}):

@@ -379,6 +379,27 @@ def _supported(row, values):
             and re.search(r"屏幕尺寸：\s*" + re.escape(values["size"]) + r"\s*(?:英寸|吋)", row["display"]) is not None)
 
 
+def finish_weight(col):
+    """Recheck the joined store identity and the literal finish-to-weight mapping."""
+    if (not _STORE.fullmatch(col.get("shop_url") or "") or not _HONOR.fullmatch(col.get("url") or "")
+            or not col["url"].endswith("/spec/") or col.get("directory_url") != SEEDS["荣耀"][0]
+            or not re.fullmatch(_ID, col.get("sku_id") or "")):
+        return False
+    family = col.get("family") or ""
+    name, _, year = family.rpartition(" ")
+    title = col.get("model") or ""
+    if not name or not title.startswith(family + " "):
+        return False
+    values = _CONFIG.fullmatch(title[len(name)+1:])
+    if (not values or values["year"] != year or any(values[k] != col.get(k) for k in
+            ("cpu", "gpu", "memory", "storage", "variant"))):
+        return False
+    finish = values["variant"]
+    return (bool(re.fullmatch(re.escape(finish) + r"[：:]\s*约?\s*\d+(?:\.\d+)?\s*(?:kg|g|千克|克)",
+                              col.get("weight") or "", re.I))
+            and re.search(r"屏幕尺寸：\s*" + re.escape(values["size"]) + r"\s*(?:英寸|吋)", col["display"]) is not None)
+
+
 def combine(brand, documents):
     """Join official pages through a unique catalogue card and explicit finish."""
     if brand != "荣耀":

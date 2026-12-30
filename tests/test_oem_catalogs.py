@@ -124,6 +124,44 @@ def test_wrong_identity_changed_options_and_neighbour_skus_are_rejected():
         assert not combine("荣耀", {**docs, SPEC:other})
 
 
+def test_store_confirms_only_the_colour_weight_after_unique_reverse_match():
+    from datetime import datetime, timezone
+    from scripts.oem_evidence import apply_columns
+
+    now = datetime(2026,12,30,3,tzinfo=timezone.utc)
+    stamp = "2026-12-30T02:40:00+00:00"
+    docs = {INDEX:page(INDEX, card()), SPEC:spec(), SHOP:store()}
+    (_, _, sold), = combine("荣耀", docs)
+    col = dict(sold, brand="荣耀", url=SPEC, shop_url=SHOP, directory_url=INDEX,
+               checked_at=stamp, shop_checked_at=stamp, directory_checked_at=stamp,
+               sha256="a"*64, shop_sha256="b"*64, directory_sha256="c"*64, battery="90Wh")
+    title = FAMILY + " 2027(U9 299HX Plus/32GB/1TB/RTX5010Ti/雪白)"
+    item = dict(brand="荣耀", title=title, cpu="Ultra 9 299HX", gpu="RTX 5010 Ti", dedicated_gpu=True,
+                memory_gb=32, storage_gb=1024, refresh_rate=240, screen_size=16, resolution="2560×1600",
+                evidence={"cpu":"Ultra 9 299HX Plus","gpu":"NVIDIA RTX 5010 Ti"},
+                weight_kg=2.41, battery_wh=90)
+    result = {"items":[dict(item)]}
+    assert apply_columns(result,[col],now)["sku"] == 1
+    proof = result["items"][0]["manufacturer_evidence"]
+    assert proof["weight_kg"]["status"] == "confirmed" and proof["weight_kg"]["sku_id"] == SKU
+    assert proof["battery_wh"]["scope"] == "series"
+    assert apply_columns(result,[],now)["sku"] == 1
+    proof["weight_kg"]["shop_checked_at"] = "2026-01-01T00:00:00Z"
+    assert not apply_columns(result,[],now).get("sku")
+    for patch in (dict(shop_url=INDEX), dict(shop_sha256=""), dict(directory_url=SHOP),
+                  dict(directory_checked_at="2026-06-01T00:00:00Z"), dict(shop_checked_at="2027-01-01T00:00:00Z"),
+                  dict(variant="银灰"), dict(weight="银灰：约2.41kg"), dict(weight="约2.41kg"),
+                  dict(sku_id=""), dict(display=col["display"].replace("240Hz","165Hz")),
+                  dict(display=col["display"]+"\n1920×1080"),dict(model=NAME.replace("299HX","298HX"))):
+        assert not apply_columns({"items":[dict(item)]},[dict(col, **patch)],now).get("sku")
+    for patch in (dict(title=title.replace("雪白","银灰")), dict(title=title.replace("雪白","雪白/银灰")),
+                  dict(title=title.replace(" Plus","")), dict(memory_gb=16), dict(refresh_rate=None),
+                  dict(resolution="1920×1080"), dict(evidence={}), dict(gpu_conflict=True)):
+        assert not apply_columns({"items":[dict(item,**patch)]},[col],now).get("sku")
+    assert not apply_columns({"items":[dict(item),dict(item)]},[col],now).get("sku")
+    assert not apply_columns({"items":[dict(item)]},[col,dict(col,sku_id=GROUP)],now).get("sku")
+
+
 def test_acer_ignores_desktops_javascript_and_picture_only_specifications():
     url = SEEDS["宏碁"][0]
     doc = page(url, """<ul class="nav-fir"><li><a href="../category.html?parentid=324">游戏本</a>

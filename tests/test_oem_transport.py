@@ -69,6 +69,50 @@ def test_supplement_reuses_private_draft_and_cannot_switch_release(tmp_path,monk
         bridge.receive(client,tmp_path,BASE,SHA)
 
 
+def test_only_replay_the_published_packet_with_its_original_source_digest(tmp_path, monkeypatch):
+    client = GitHub()
+    doc = docs.packet("https://www.honor.com/cn/laptops/", b"<title>catalogue</title>", "2026-12-29T01:00:00Z")
+    body = dict(schema=1, producer=REV, period=DAY, baseline=BASE, baseline_sha256=SHA, pages=[doc])
+    src = tmp_path/"original.json"
+    src.write_bytes(json.dumps(body, **ENCODING).encode())
+    ref = bridge.upload(client, src)
+    audit = dict(digest=ref["AWS_OEM_SHA256"], pages=1, period=DAY)
+    def published(**updates):
+        return json.dumps({"pipeline":{"manufacturer":dict(audit, **updates), "reprocessed_from":BASE}}).encode()
+    def load(blob, planned=None):
+        return bridge.receive(client, tmp_path, "cnb-data-later", planned or digest(blob), published=blob)
+    source = dict(tag_name=BASE, draft=False, assets=[
+        dict(name=n,state="uploaded",size=100,digest="sha256:"+SHA)
+        for n in ("manifest.json","verified-site.zip","laptops-latest.json")])
+    monkeypatch.setattr(client, "get_release", lambda tag:source if tag==BASE else None, raising=False)
+    monkeypatch.setattr(bridge, "download_assets",
+                        lambda api,draft,files,folder:(folder/bridge.FILE).write_bytes(api.blob))
+    monkeypatch.setattr(bridge, "unpack", lambda b,p,v:docs.unpack(
+        b,p,v,datetime(2026,12,30,tzinfo=timezone.utc)))
+    monkeypatch.setenv("AWS_OEM_REPLAY_ID", ref["AWS_OEM_ID"])
+    assert load(published()) == body
+    assert load(published(source_release=BASE)) == body
+    for blob in (published(pages=2), published(period="20261228"), published(digest="c"*64),
+                 published(source_release="cnb-data-other")):
+        with pytest.raises(ValueError):
+            load(blob)
+    with pytest.raises(ValueError):
+        load(published(), "d"*64)
+    source["assets"][-1]["digest"] = "sha256:"+"e"*64
+    with pytest.raises(ValueError):
+        load(published())
+    source["assets"][-1]["digest"] = "sha256:"+SHA
+    client.entries[0]["target_commitish"] = "c"*40
+    with pytest.raises(ValueError):
+        load(published())
+    client.entries[0]["target_commitish"] = REV
+    with pytest.raises(ValueError):
+        bridge.receive(client,tmp_path,BASE,SHA)
+    monkeypatch.setenv("AWS_OEM_ID",ref["AWS_OEM_ID"])
+    with pytest.raises(ValueError):
+        load(published())
+
+
 def test_global_page_limit_distinct_brand_origins_no_redirect_reuse(monkeypatch):
     pages=[]
     class Response(requests.Response):

@@ -11,7 +11,7 @@ import re
 import requests
 
 from scripts.aws_batch import atomic, digest
-from scripts.download_verified_release import download_assets
+from scripts.download_verified_release import download_assets, select_release, uploaded_assets
 from scripts.oem_documents import BUNDLE_LIMIT, unpack
 
 FILE = "manufacturer.json"
@@ -41,14 +41,37 @@ def upload(api, path):
     return {"AWS_OEM_ID":str(draft["id"]), "AWS_OEM_SHA256":sha}
 
 
-def receive(api, directory, baseline, planned):
+def _published_reference(api, published, planned):
+    # The hosted caller already verified the current release manifest. The
+    # published digest commits to every byte, including the original producer.
+    if not published or digest(published) != planned:
+        raise ValueError("unverified release for manufacturer replay")
+    pipeline = json.loads(published)["pipeline"]
+    audit = pipeline["manufacturer"]
+    tag = audit.get("source_release") or pipeline["reprocessed_from"]
+    release = select_release(api, tag, allow_legacy=False)
+    asset = uploaded_assets(release).get("laptops-latest.json", {})
+    identity = asset.get("digest") or ""
+    if (not re.fullmatch("sha256:[a-f0-9]{64}", identity)
+            or not re.fullmatch("[a-f0-9]{64}", audit.get("digest") or "")):
+        raise ValueError("unverified source for manufacturer replay")
+    return audit, tag, identity[7:]
+
+
+def receive(api, directory, baseline, planned, *, published=None):
     number, sha = os.getenv("AWS_OEM_ID"), os.getenv("AWS_OEM_SHA256")
-    if number is None and sha is None:
+    replay = os.getenv("AWS_OEM_REPLAY_ID")
+    if replay is not None:
+        if number is not None or sha is not None:
+            raise ValueError("cannot mix new and published manufacturer inputs")
+        audit, baseline, planned = _published_reference(api, published, planned)
+        number, sha = replay, audit["digest"]
+    elif number is None and sha is None:
         return None
     if not re.fullmatch("[1-9][0-9]{0,18}",number or "") or not re.fullmatch("[a-f0-9]{64}",sha or ""):
         raise ValueError("missing manufacturer reference")
     draft=api.request("GET","/releases/"+number)
-    producer=api.request("GET","/commits/main")["sha"]
+    producer = draft["target_commitish"] if replay is not None else api.request("GET","/commits/main")["sha"]
     if (draft["id"]!=int(number) or draft.get("draft") is not True
             or draft["tag_name"]!=_name(sha) or draft["target_commitish"]!=producer
             or len(draft["assets"])!=1 or draft["assets"][0]["name"]!=FILE
@@ -63,6 +86,13 @@ def receive(api, directory, baseline, planned):
     if (bundle.get("baseline")!=baseline or bundle.get("baseline_sha256")!=planned
             or bundle["producer"]!=producer or not bundle["pages"]):
         raise ValueError("inspection baseline changed")
+    if replay is not None:
+        if (bundle["period"] != audit["period"] or len(bundle["pages"]) != audit["pages"]
+                or not re.fullmatch("[0-9a-f]{40}", producer)):
+            raise ValueError("changed manufacturer replay")
+        # Reapply age, host, day, duplicate and content checks to the original documents.
+        for _ in unpack(bundle, audit["period"], producer):
+            pass
     return bundle
 
 

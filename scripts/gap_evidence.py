@@ -10,20 +10,20 @@ from pathlib import Path
 
 if __package__:
     from .aws_batch import ENCODING, digest, series_members, valid_link
-    from .evidence_checks import cpu_edition_conflict, title_disagreements, title_capacities
+    from .evidence_checks import cpu_claim, cpu_edition_conflict, title_disagreements, title_capacities
     from .pc_series import valid_proof
     from .catalog_evidence import exact_variant, gpu_model
     from .catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
     from .crawler_utils import normalize_resolution, parse_capacity_gb
-    from .merge_data import build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
+    from .merge_data import BRAND_ALIASES, build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
 else:
     from aws_batch import ENCODING, digest, series_members, valid_link
-    from evidence_checks import cpu_edition_conflict, title_disagreements, title_capacities
+    from evidence_checks import cpu_claim, cpu_edition_conflict, title_disagreements, title_capacities
     from pc_series import valid_proof
     from catalog_evidence import exact_variant, gpu_model
     from catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
     from crawler_utils import normalize_resolution, parse_capacity_gb
-    from merge_data import build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
+    from merge_data import BRAND_ALIASES, build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
 
 
 def native_detail(source, row):
@@ -123,10 +123,75 @@ def _qualified_identities(row):
         yield dict(row, model_identity=base + " " + sizes[0] + "英寸")
 
 
+def _brand_pair(row):
+    """Index literal families, with or without an English alias before the Chinese brand."""
+    brand = row.get("brand")
+    title = row.get("title") or ""
+    if (not isinstance(brand, str) or not re.fullmatch(r"[\u4e00-\u9fff]+", brand)
+            or not isinstance(title, str) or row.get("model_identity") or row.get("model") not in (None, title)):
+        return None
+    base = re.split(r"[（(]", title)[0].strip()
+    head, sep, body = base.partition(brand)
+    alias = head.strip().lower()
+    if not sep or (alias and (not alias.isascii() or BRAND_ALIASES.get(alias) != brand)):
+        return None
+    stem = re.sub(r"[\s·]", "", body).casefold()
+    if not stem or brand in stem or re.search(r"[/|+]", stem):
+        return None
+    return (brand, stem), bool(alias)
+
+
+def _parallel_title(row, item):
+    """A strict secondary comparison, never an alternate identity for merging."""
+    a, b = _brand_pair(row), _brand_pair(item)
+    if (not a or not b or a[0] != b[0] or a[1] == b[1] or "series_proof" in row
+            or "ZOL" not in item.get("atomic_source_names", ())
+            or item.get("source_urls", {}).get("ZOL") != item.get("source_url")
+            or not re.fullmatch(r"https://detail\.zol\.com\.cn/notebook/index[1-9]\d*\.shtml",
+                                item.get("source_url") or "")):
+        return False
+    details = row.get("evidence") or {}
+    model = details.get("pc_model")
+    if (not isinstance(model, str) or not model or not row["title"].endswith(model)
+            or re.sub(r"[\s·]", "", re.split(r"[（(]", model)[0]).casefold() != a[0][1]
+            or any(not row.get(k) or row[k] != item.get(k) for k in
+                   ("screen_size", "refresh_rate", "memory_gb", "storage_gb"))
+            or any(parse_capacity_gb(details.get(k)) != row[k] for k in ("memory_gb", "storage_gb"))
+            or not re.fullmatch(r"\d{3,5}×\d{3,5}", normalize_resolution(row.get("resolution")) or "")
+            or normalize_resolution(row["resolution"]) != normalize_resolution(item.get("resolution"))):
+        return False
+    launch = re.match(r"(20[12]\d)年", str(details.get("pc_year") or ""))
+    years = re.findall(r"(?<!\d)20[12]\d(?!\d)", re.split(r"[（(]", row["title"])[0])
+    if years and (not launch or years != [launch[1]]):
+        return False
+    # Do not lose colour, bundle, generation or other qualifiers in parentheses.
+    for record in (row, item):
+        raw = record.get("evidence") or {}
+        title = record["title"]
+        suffix = re.fullmatch(
+            r"[^()（）]+[（(]((?:酷睿)?(?:Ultra|U|i|R|锐龙)\s*[3579][ -]*\d{3,5}H[XSK]?(?: Plus)?)"
+            r"/\d+GB/\d+[GT]B/(?:RTX|GTX)\s*\d{4}(?:\s*Ti)?(?:/\d(?:\.\d)?K)?(?:/\d+Hz)?[）)]", title, re.I)
+        if (not suffix or not _title_agrees(record, complete=True) or record.get("gpu_conflict")
+                or record.get("dedicated_gpu") is not True or record.get("conflicts")
+                or any(not isinstance(raw.get(k), str) or not raw[k] or raw[k] == title for k in ("cpu", "gpu"))
+                or cpu_claim(raw["cpu"]) != cpu_claim(suffix[1]) or not cpu_claim(suffix[1])
+                or gpu_model(raw["gpu"]) != gpu_model(title)
+                or re.search(r"选配|可选|或|[/|]", raw["cpu"] + raw["gpu"])):
+            return False
+    # Only the comparison copy gets the other spelling, after checking both families.
+    projected = dict(row, model_identity=re.split(r"[（(]", item["title"])[0].strip())
+    return same_configuration(projected, item)
+
+
 def _matching_items(row, by_identity):
     family = by_identity.get(build_identity_key(row), [])
     matches = [i for i in family if same_configuration(row, i)]
     if row.get("source") == "PConline":
+        pair = _brand_pair(row)
+        if pair:
+            for item in by_identity.get(pair[0], []):
+                if _parallel_title(row, item) and all(other is not item for other in matches):
+                    matches.append(item)
         for qualified in _qualified_identities(row):
             dated = by_identity.get(build_identity_key(qualified), [])
             family = family or dated
@@ -360,12 +425,15 @@ def _detail_failure(row):
     return "other_warning" if warning else "invalid_native"
 
 
-def attach_links(payload, batch):
+def attach_links(payload, batch, *, replay_brand_pairs=False):
     items = payload["items"]
     by_identity = defaultdict(list)
     owners = defaultdict(list)
     for item in items:
         by_identity[build_identity_key(item)].append(item)
+        pair = _brand_pair(item)
+        if pair:
+            by_identity[pair[0]].append(item)
         for url in item.get("source_urls", {}).values():
             owners[url].append(item)
     before = sum(len(i["atomic_source_names"]) >= 2 for i in items)
@@ -420,8 +488,11 @@ def attach_links(payload, batch):
         if linked and (len(linked) != 1 or linked[0] is not item):
             report["discarded"]["url_collision"] += 1
             continue
-        if not linked and source in item["atomic_source_names"]:
+        if not linked and (source in item["atomic_source_names"] or source in item.get("source_urls", {})):
             report["discarded"]["different_url"] += 1
+            continue
+        if replay_brand_pairs and (linked or source != "PConline" or not _parallel_title(row, item)):
+            report["discarded"]["outside_replay"] += 1
             continue
         if linked and same_listing(item, row, source):
             old = item.get("listing_evidence", {}).get(source, {})

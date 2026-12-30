@@ -92,7 +92,8 @@ def extract(data, period, producer, now=None):
     joined = {url for url,_,_ in pairs}
     for url, shop, col in pairs:
         cols.append(dict(col,brand="荣耀", **seen[url], shop_url=shop, shop_sha256=seen[shop]["sha256"],
-                         directory_url=directory,directory_sha256=seen[directory]["sha256"]))
+                         shop_checked_at=seen[shop]["checked_at"], directory_url=directory,
+                         directory_sha256=seen[directory]["sha256"], directory_checked_at=seen[directory]["checked_at"]))
     for url, soup in honor.items():
         if url not in joined:
             for col in oem_catalogs.columns("荣耀",url,soup):
@@ -105,6 +106,8 @@ def enrich(payload, bundle, period, producer):
     stats = apply_columns(payload,cols)
     report = dict(period=period, digest=digest(json.dumps(bundle,**ENCODING).encode()),
                   pages=len(bundle["pages"]), columns=len(cols), **stats)
+    if "baseline" in bundle:
+        report["source_release"] = bundle["baseline"]
     brands = defaultdict(list)
     for item in payload["items"]:
         brands[item["brand"]].append(item)
