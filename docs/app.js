@@ -12,6 +12,7 @@
     // Identity keys can span several RAM/GPU variants. Use the original payload row.
     skuIds: new WeakMap(),
     expandedSkus: new Set(),
+    pages: {table:1,cards:1}, pageSize:50, pageCount:1, visibleGroups:new Map(),
     sortRules: [{ field: "source_rank", dir: "asc" }],
     filters: {
       search: "",
@@ -207,11 +208,13 @@
     const date = value.slice(0, 10);
     return Number.isFinite(time) && new Date(date).toISOString().startsWith(date) ? time : NaN;
   }
+  function boundReadings(item, rows) {
+    return (Array.isArray(rows) ? rows : []).filter(o => o && item.atomic_source_names?.includes(o.source) &&
+      observationTime(o.checked_at) <= Date.now() && typeof o.url === "string" &&
+      item.source_urls?.[o.source] === o.url && listingUrl(item, o.source) === o.url && Boolean(o.url));
+  }
   function traceCount(item, rows) {
-    // A historical aggregate with a borrowed URL cannot vouch for a platform.
-    const bound = rows.filter(o => item.atomic_source_names?.includes(o.source) && Number.isFinite(observationTime(o.checked_at)) &&
-      typeof o.url === "string" && o.url.startsWith("https://") && item.source_urls?.[o.source] === o.url && listingUrl(item, o.source));
-    return new Set(bound.map(o => o.source)).size;
+    return new Set(boundReadings(item, rows).map(o=>o.source)).size;
   }
 
   const lenovoHosts = ["psref.lenovo.com", "think.lenovo.com.cn", "www.lenovo.com.cn",
@@ -701,6 +704,7 @@
     series_key: "系列标识", series_name: "系列名称", offers: "分来源报价", kind: "报价类型",
     conflict_kinds: "待核类型", comparison_notes: "对照说明", manufacturer_evidence: "厂商参数",
     scope: "适用范围", status: "核验状态", note: "说明", sha256: "内容摘要",
+    field_history: "历史参数读数", archive_evidence: "历史复核", core_sources: "核心参数来源",
     field_evidence: "分来源参数", conflicts: "待核原因", multi_verified: "多源参数互证",
     gpu_conflict: "显卡冲突", official_verified: "官网核验", value: "参数值", raw: "来源原文",
     price_checked_at: "核价时间", price_url: "报价链接", source: "来源", source_count: "来源数",
@@ -860,11 +864,63 @@
     return typeof value === "string" ? value.trim().replace(/\s*(?:nits?|尼特|cd\/m[²2])$/i, "") : value;
   }
 
+  // Search aliases are deliberately separate from publication identity.
+  const brandTerms = {
+    "华硕":"ASUS", "宏碁":"Acer 宏基", "微星":"MSI", "惠普":"HP", "联想":"Lenovo",
+    ThinkBook:"联想 ThinkBook", ThinkPad:"联想 ThinkPad", ROG:"华硕 ASUS 玩家国度",
+    "机械革命":"MECHREVO", "雷神":"ThundeRobot", "神舟":"Hasee", "荣耀":"HONOR",
+    "戴尔":"Dell", Alienware:"戴尔 Dell 外星人", "七彩虹":"Colorful",
+    "机械师":"Machenike", Redmi:"红米 小米", "未来人类":"Terrans Force",
+  };
+  function searchText(value) {
+    return String(value ?? "").normalize("NFKC").toLowerCase()
+      .replace(/(^|[^a-z0-9.])(?:20)?([12]\d)(?:年款|款)/g,(_,prefix,year)=>prefix+"20"+year)
+      .replace(/[\s·_-]/g,"");
+  }
+  const searchIndex = new WeakMap();
+  function matchesSearch(item, value) {
+    const query = searchText(value);
+    if (!query) return true;
+    if (!searchIndex.has(item)) {
+      const text = [item.title,item.model,item.series_name,item.cpu,item.gpu,item.brand,item.source_product_id,
+        ...Object.values(item.listing_evidence || {}).map(x=>x?.source_product_id)];
+      const aliases = Object.hasOwn(brandTerms,item.brand) ? brandTerms[item.brand].split(" ") : [];
+      const brands=[item.brand,...aliases].filter(Boolean).map(searchText);
+      let body=searchText(item.title);
+      // Handle both Acer宏碁 and HP(惠普), without changing the stored model.
+      for (let i=0;i<2;i++) {
+        const prefix=brands.find(term=>body.startsWith(term) || body.startsWith("("+term+")"));
+        if (!prefix) break;
+        body=body.slice(prefix.length+(body.startsWith("(")?2:0));
+      }
+      for (const term of brands) text.push(term, term+body);
+      searchIndex.set(item,text.map(searchText).filter(Boolean));
+    }
+    const index = searchIndex.get(item);
+    return index.some(t=>t.includes(query)) || value.trim().split(/\s+/).every(part=>{
+      const token=searchText(part);
+      return token && index.some(t=>t.includes(token));
+    });
+  }
+
+  function bindSearch(input, apply) {
+    let composing=false, last=input.value;
+    const commit=()=>{
+      if (input.value !== last || input.value !== state.filters.search) {
+        last=input.value;
+        apply();
+      }
+    };
+    input.addEventListener("compositionstart",()=>{composing=true;});
+    input.addEventListener("compositionend",()=>{composing=false;commit();});
+    input.addEventListener("input",e=>{if(!composing && !e.isComposing) commit();});
+  }
+
   function applyFilters() {
     const f = state.filters;
-    const query = f.search.trim().toLocaleLowerCase("zh-CN");
+    const query = f.search.trim();
     state.filtered = state.items.filter((item, index) => {
-      if (query && ![item.title, item.model, item.series_name, item.cpu, item.gpu, item.brand].join(" ").toLocaleLowerCase("zh-CN").includes(query)) return false;
+      if (query && !matchesSearch(item,query)) return false;
       if (!hardwareMatches(state.hardware[index], f)) return false;
       if (f.brand && item.brand !== f.brand) return false;
       if (f.resolution && item.resolution !== f.resolution) return false;
@@ -944,6 +1000,7 @@
   }
 
   function sortItems() {
+    state.pages = {table:1,cards:1};
     const rules = state.sortRules || [{ field: "source_rank", dir: "asc" }];
     state.filtered.sort((a, b) => {
       for (const rule of rules) {
@@ -958,6 +1015,10 @@
     const box = $("#sort-rules");
     if (!box) return;
     const rules = state.sortRules || [{ field: "source_rank", dir: "asc" }];
+    const active=document.activeElement;
+    const control=box.contains(active) && ["data-sort-dir","data-sort-field","data-sort-remove"]
+      .find(attr=>active.hasAttribute(attr));
+    const position=control ? Math.min(Number(active.getAttribute(control)),rules.length-1) : -1;
     box.innerHTML = rules.map((rule, i) => {
       const fieldOptions = SORT_FIELDS.map(([val, label]) =>
         `<option value="${val}" ${rule.field === val ? "selected" : ""}>${label}</option>`).join("");
@@ -968,6 +1029,7 @@
         <button type="button" class="sort-remove" data-sort-remove="${i}" title="删除该关键字">×</button>
       </div>`;
     }).join("");
+    if (control) box.querySelector(`[${control}="${position}"]`)?.focus({preventScroll:true});
   }
 
   const columns = [
@@ -995,7 +1057,7 @@
     $("#empty-columns").hidden = !empty.length;
     $("#empty-count").textContent = "（" + empty.length + "）";
     const hidden = $("#show-empty").checked ? [] : empty;
-    document.querySelectorAll("thead th").forEach((th, index) => { th.hidden = hidden.includes(index); });
+    document.querySelectorAll("#table-view thead th").forEach((th, index) => { th.hidden = hidden.includes(index); });
     if (hidden.length) {
       for (const row of document.querySelectorAll("#laptop-rows tr[data-sku]")) {
         for (const index of hidden) row.cells[index].hidden = true;
@@ -1004,11 +1066,177 @@
     }
   }
 
+  const auditFields = [
+    "cpu","gpu","dedicated_gpu","memory_gb","storage_gb","screen_size","resolution","refresh_rate",
+    "numeric_keypad","keyboard_backlight","brightness","hdr_brightness","storage_protocol","storage_slots",
+    "screen_type","color_gamut","ports","battery_wh","weight_kg","usb4","usb_pd","video_output",
+    "port_bandwidth_gbps","thunderbolt_version","memory_expandable",
+  ];
+  const absent = v => v == null || v === "" || (Array.isArray(v) && !v.length);
+  const pct = (n,total) => total ? (100*n/total).toFixed(1) + "%" : "—";
+
+  function readingKey(key,v) {
+    if (Array.isArray(v)) return JSON.stringify(v.map(value=>readingKey(key,value)).sort());
+    let value = String(v ?? "").normalize("NFKC").toLowerCase().trim().replace(/\s+/g," ");
+    if (key==="cpu" || key==="gpu") value=value.replace(/^(?:(?:intel|amd|nvidia|geforce|英特尔|酷睿)\s*)+/,"")
+      .replace(/^(ryzen|锐龙)(?=\s*[3579])/,"r").replace(/[\s-]+/g,"");
+    if (key==="resolution") value=value.replace(/(\d)\s*[x*×]\s*(\d)/,"$1×$2");
+    return value;
+  }
+  function auditField(item,key,pending) {
+    const direct = boundReadings(item,item.field_evidence?.[key] || []).filter(e=>!absent(e.value));
+    const archive = item.archive_evidence;
+    const saved = archive?.readings?.[key];
+    const restored = saved?.source==="ZOL" && saved.url===item.source_url && saved.checked_at===item.fetched_at &&
+      saved.checked_at===archive.checked_at && !absent(saved.value) && !direct.some(e=>e.source==="ZOL") &&
+      boundReadings(item,[saved]).length===1;
+    if (restored) direct.push(saved);
+    const platforms = new Set(direct.map(e=>e.source));
+    const dates=direct.map(e=>observationTime(e.checked_at));
+    const missing = absent(item[key]), conflict=pending.has(key);
+    const agreed = !missing && !conflict && platforms.size>=2 &&
+      direct.every(e=>readingKey(key,e.value)===readingKey(key,item[key]));
+    const maker = item.manufacturer_evidence?.[key];
+    const status = makerStatus(maker,item);
+    const exact = status==="confirmed" || status==="disagrees";
+    return {direct,platforms,missing,conflict,agreed,exact,restored:restored ? saved : null,latest:dates.length?Math.max(...dates):0,
+      maker:status ? makerLabels[status] : "", checked:status ? observationDate(maker.checked_at) : ""};
+  }
+
+  function coverage(rows) {
+    const stats = auditFields.map(key=>({key,restored:0,missing:0,single:0,multiple:0,agreed:0,exact:0,conflict:0,latest:0}));
+    for (const item of rows) {
+      const pending = new Set(pendingFields(item));
+      for (const s of stats) {
+        const v = auditField(item,s.key,pending);
+        s.restored+=Number(Boolean(v.restored));
+        s.single+=Number(v.platforms.size===1);
+        s.multiple+=Number(v.platforms.size>1);
+        for (const key of ["agreed","exact","missing","conflict"]) s[key]+=Number(v[key]);
+        s.latest=Math.max(s.latest,v.latest);
+      }
+    }
+    return stats;
+  }
+
+  const auditHead = ["字段","缺失","单平台","多平台","同值互证","厂商核对","待核","档案补证","最近平台观测"];
+  function coverageLine(s,total) {
+    const rate=n=>n+" · "+pct(n,total);
+    return [fieldLabel(s.key),rate(s.missing),s.single,s.multiple,rate(s.agreed),s.exact,
+      rate(s.conflict),s.restored,s.latest ? observationDate(new Date(s.latest).toISOString()) : "—"];
+  }
+
+  function renderAudit() {
+    if (!$("#audit-panel").open) return;
+    const items=state.filtered, key=$("#audit-sort").value;
+    const stats=coverage(items);
+    if (key) stats.sort((a,b)=>b[key]-a[key]);
+    const rows=stats.map(s=>coverageLine(s,items.length));
+    const n=items.filter(i=>i.core_sources?.length>=2 && disputed(i)).length;
+    $("#audit-count").textContent = "全部命中 "+items.length+" 款 · "+stats.length+" 个字段 · 核心读数齐全但有待核项 "+n+" 款";
+    $("#audit-grid").innerHTML = `<table aria-label="各字段来源覆盖"><thead><tr>${auditHead.map(h=>`<th scope="col">${h}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map(row=>`<tr>${row.map((v,i)=>i ? `<td>${escapeHtml(v)}</td>` : `<th scope="row">${escapeHtml(v)}</th>`).join("")}</tr>`).join("")}</tbody></table>`;
+    for(const button of document.querySelectorAll("[data-export-audit]")) button.disabled=!items.length;
+  }
+
+  function csvCell(value) {
+    let v=String(value ?? "");
+    const start=v.normalize("NFKC").replace(/^[\s\x00-\x1f\u200b-\u200f\ufeff]+/,"");
+    if (/^[=+@-]/.test(start) || /^[\t\r\n]/.test(v)) v="'"+v;
+    return '"'+v.replaceAll('"','""')+'"';
+  }
+
+  function auditCSV(rows,detail) {
+    let data;
+    if (detail) {
+      data=[["品牌","型号","主商品","字段","当前值","缺失","可追溯平台数","同值互证","待核","厂商状态","官网核对日期","平台、日期、读数和商品页","较早平台读数","档案补证原文"]];
+      for (const item of rows) {
+        const pending = new Set(pendingFields(item));
+        const primary=(item.atomic_source_names||[]).map(k=>listingUrl(item,k)).find(url=>url && url===item.source_url);
+        const line=o=>[o.source,observationDate(o.checked_at),factText(o.value),o.url].join(" · ");
+        for (const key of auditFields) {
+          const v=auditField(item,key,pending);
+          const history=boundReadings(item,item.field_history?.[key] || []);
+          data.push([item.brand,item.title,primary,fieldLabel(key),v.missing?"":factText(item[key]),Number(v.missing),
+            v.platforms.size,Number(v.agreed),Number(v.conflict),v.maker,v.checked,
+            v.direct.map(line).join("\n"),history.map(line).join("\n"),v.restored?.raw || ""]);
+        }
+      }
+    } else {
+      data=[["字段","配置数","缺失","缺失率","单平台","多平台","同值互证","互证率","厂商核对","待核","待核率","档案补证","最近平台观测"],
+        ...coverage(rows).map(s=>[fieldLabel(s.key),rows.length,s.missing,pct(s.missing,rows.length),s.single,
+          s.multiple,s.agreed,pct(s.agreed,rows.length),s.exact,s.conflict,pct(s.conflict,rows.length),s.restored,
+          s.latest?observationDate(new Date(s.latest).toISOString()):""])];
+    }
+    return "\ufeff"+data.map(row=>row.map(csvCell).join(",")).join("\r\n")+"\r\n";
+  }
+
+  function downloadAudit(detail) {
+    if (!state.filtered.length) return;
+    const blob = new Blob([auditCSV(state.filtered,detail)],{type:"text/csv;charset=utf-8"});
+    const link=document.createElement("a");
+    link.href=URL.createObjectURL(blob);
+    link.download=detail?"笔记本字段明细.csv":"笔记本字段覆盖.csv";
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+  }
+
+  function pageWindow(total,requested,size) {
+    const width = size===0 ? Math.max(1,total) : size;
+    const count = Math.max(1,Math.ceil(total/width));
+    const page = Math.max(1,Math.min(count,requested));
+    return {page,count,first:(page-1)*width,end:Math.min(total,page*width)};
+  }
+
+  function changePage(delta) {
+    const current = state.pages[state.view];
+    const next = Math.max(1,Math.min(state.pageCount,current+delta));
+    if (next===current) return;
+    state.pages[state.view]=next;
+    renderResults();
+    $("#pager").scrollIntoView({block:"nearest"});
+  }
+
+  function syncPager(total) {
+    const view=state.view;
+    const win=pageWindow(total,state.pages[view],state.pageSize);
+    state.pages[view]=win.page;
+    state.pageCount=win.count;
+    $("#pager").hidden=!total;
+    const unit=view==="table"?"款":"个系列";
+    $("#page-range").textContent = total ? (win.first+1)+"–"+win.end+" / "+total+" "+unit : "";
+    $("#page-number").replaceChildren(...Array.from({length:win.count},(_,i)=>new Option("第 "+(i+1)+" 页",String(i+1))));
+    $("#page-number").value=String(win.page);
+    $("#page-prev").setAttribute("aria-disabled",String(win.page===1));
+    $("#page-next").setAttribute("aria-disabled",String(win.page===win.count));
+    return win;
+  }
+
+  function bindResultTools() {
+    $("#audit-panel").addEventListener("toggle",renderAudit);
+    $("#audit-sort").addEventListener("change",renderAudit);
+    for(const button of document.querySelectorAll("[data-export-audit]")){
+      button.addEventListener("click",()=>downloadAudit(button.dataset.exportAudit==="detail"));
+    }
+    $("#page-size").value=String(state.pageSize);
+    $("#page-size").addEventListener("change",e=>{
+      state.pageSize=Number(e.target.value);
+      state.pages={table:1,cards:1};
+      renderResults();
+    });
+    $("#page-prev").addEventListener("click",()=>changePage(-1));
+    $("#page-next").addEventListener("click",()=>changePage(1));
+    $("#page-number").addEventListener("change",e=>changePage(Number(e.target.value)-state.pages[state.view]));
+  }
+
   function renderResults() {
     $("#visible-count").textContent = state.filtered.length;
-    $("#laptop-rows").innerHTML = state.filtered.map(rowTemplate).join("");
-    // 卡片视图 = SPU 级：按系列分组折叠，组内展开各 SKU 卡片
     const groups = groupRowsBySpu(state.filtered);
+    const table=state.view==="table";
+    const windowRows=syncPager(table ? state.filtered.length : groups.length);
+    $("#laptop-rows").innerHTML = table ? state.filtered.slice(windowRows.first,windowRows.end).map(rowTemplate).join("") : "";
+    const pageGroups=table ? [] : groups.slice(windowRows.first,windowRows.end);
+    state.visibleGroups = new Map(pageGroups.map(g=>[g.key,g.rows]));
     $("#series-count").textContent = groups.length;
     const prices = state.filtered.map(item => selectedOffer(item)).filter(Boolean);
     const fresh = prices.filter(row => recent(row)).length;
@@ -1019,10 +1247,11 @@
     $("#conflict-coverage").textContent = Object.entries(disputeLabels)
       .map(([key, name]) => name + " " + kinds.filter(set => set.has(key)).length).join(" · ");
     syncColumns();
-    $("#card-view").innerHTML = groups.map((g, gi) => {
+    renderAudit();
+    $("#card-view").innerHTML = pageGroups.map((g, gi) => {
       const expanded = state.expandedSeries.has(g.key);
       const detailId = "spu-models-" + gi;
-      const cards = g.rows.map(cardTemplate).join("");
+      const cards = expanded ? g.rows.map(cardTemplate).join("") : "";
       return `<section class="spu-group" data-spu="${escapeHtml(g.key)}">
         <button type="button" class="spu-toggle" data-spu-key="${escapeHtml(g.key)}" aria-expanded="${expanded}" aria-controls="${detailId}">
           <span class="spu-name">${escapeHtml(g.name)}</span>
@@ -1096,13 +1325,20 @@
     const btn = e.target.closest(".spu-toggle");
     if (!btn) return;
     const key = btn.dataset.spuKey;
-    if (state.expandedSeries.has(key)) state.expandedSeries.delete(key);
-    else state.expandedSeries.add(key);
-    renderResults();
+    const panel=document.getElementById(btn.getAttribute("aria-controls"));
+    const open=!state.expandedSeries.has(key);
+    if (open) {
+      state.expandedSeries.add(key);
+      if (!panel.childElementCount) panel.innerHTML = state.visibleGroups.get(key).map(cardTemplate).join("");
+    } else state.expandedSeries.delete(key);
+    btn.setAttribute("aria-expanded",String(open));
+    btn.querySelector(".spu-arrow").textContent=open?"▾":"▸";
+    panel.hidden=!open;
   });
 
   function setView(view) {
-    state.view = view;
+    state.view = view === "cards" ? "cards" : "table";
+    view = state.view;
     try { localStorage.setItem("nb-view", view); } catch (e) { /* private mode */ }
     document.querySelectorAll("[data-view]").forEach((button) =>
       button.classList.toggle("is-active", button.dataset.view === view));
@@ -1125,9 +1361,11 @@
   }
 
   function resetFilters(defaults, commonOnly = false) {
-    $("#search").value = "";
-    $("#attribute-filters").replaceChildren();
-    state.rules = [];
+    if (!commonOnly) {
+      $("#search").value = "";
+      $("#attribute-filters").replaceChildren();
+      state.rules = [];
+    }
     const values = defaults ? defaultFilters(state.config) : {};
     document.querySelectorAll("[data-filter]").forEach((input) => {
       const key = input.dataset.filter;
@@ -1287,7 +1525,8 @@
       expand(!window.matchMedia("(max-width: 780px)").matches);
       toggle.addEventListener("click", () => expand(fields.hidden));
     }
-    $("#search").addEventListener("input", onFilterChange);
+    bindSearch($("#search"),onFilterChange);
+    bindResultTools();
     $("#clear-filters").addEventListener("click", () => resetFilters(false));
     $("#clear-common").addEventListener("click", () => resetFilters(false, true));
     $("#reset-common").addEventListener("click", () => resetFilters(true, true));
@@ -1359,16 +1598,49 @@
       button.addEventListener("click", () => setView(button.dataset.view)));
   }
 
+  async function readRelease(fetcher = fetch, subtle = globalThis.crypto?.subtle) {
+    if (!subtle) throw new Error("请使用支持安全校验的 HTTPS 浏览器");
+    const dataPath = "data/latest.json", configPath = "data/filter_conditions.json";
+    const get = async (name, suffix) => {
+      const res = await fetcher(name + suffix, {cache:"no-store", redirect:"error"});
+      if (!res.ok) throw new Error("发布文件暂时不可用");
+      return res.arrayBuffer();
+    };
+    const parse = bytes => JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(bytes));
+    const check = async (bytes, hash) => {
+      if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) throw new Error("缺少发布摘要");
+      const digest = new Uint8Array(await subtle.digest("SHA-256",bytes));
+      if (Array.from(digest,b=>b.toString(16).padStart(2,"0")).join("") !== hash)
+        throw new Error("数据和筛选配置版本不一致");
+      return parse(bytes);
+    };
+    for (let attempt=0; attempt<2; attempt++) {
+      const suffix = attempt ? "?verify=" + Date.now() : "";
+      try {
+        const [manifest, data, filters] = await Promise.all(
+          ["data/manifest.json", dataPath, configPath].map(name=>get(name,suffix)));
+        const info = parse(manifest);
+        if (info.files?.latestJson !== dataPath || info.files?.filterConditions !== configPath ||
+            (info.assetHashes && (info.assetHashes[dataPath] !== info.latestSha256 ||
+              (info.filterSha256 !== undefined && info.assetHashes[configPath] !== info.filterSha256))))
+          throw new Error("发布清单不一致");
+        const [payload,config] = await Promise.all([check(data,info.latestSha256),
+          check(filters,info.filterSha256 ?? info.assetHashes?.[configPath])]);
+        if (!Array.isArray(payload.items) || !payload.items.length || payload.items.length !== info.rowCount ||
+            payload.count !== info.rowCount || !config?.defaults || !config?.forced)
+          throw new Error("发布内容与清单不符");
+        return {payload,config};
+      } catch (e) {
+        if (attempt) throw new Error("发布校验未通过，请稍后刷新（" + e.message + "）");
+      }
+    }
+  }
+
   async function load() {
     try {
-      const [dataResponse, configResponse] = await Promise.all([
-        fetch("data/latest.json", { cache: "no-cache" }),
-        fetch("data/filter_conditions.json", { cache: "no-cache" }),
-      ]);
-      if (!dataResponse.ok || !configResponse.ok) throw new Error("发布数据文件不存在");
-      const payload = await dataResponse.json();
-      state.config = await configResponse.json();
-      state.items = Array.isArray(payload.items) ? payload.items : [];
+      const {payload,config} = await readRelease();
+      state.config = config;
+      state.items = payload.items;
       // Suppress failed official checks without blocking the catalogue.
       await bindManufacturerEvidence(state.items).catch(() => {});
       state.items.forEach((item, index) => state.skuIds.set(item, index));
@@ -1391,8 +1663,10 @@
       bindControls();
       renderSortRules();
       $("#status").hidden = true;
+      state.view=state.view === "cards" ? "cards" : "table";
+      document.querySelectorAll("[data-view]").forEach(button=>
+        button.classList.toggle("is-active",button.dataset.view===state.view));
       resetFilters(true);
-      setView(state.view);
     } catch (error) {
       $("#status").textContent = `数据加载失败：${error.message}`;
       $("#status").classList.add("error");

@@ -103,7 +103,7 @@
               <h2 aria-live="polite"><strong id="series-count">0</strong> 个系列 · <strong id="visible-count">0</strong> 个配置</h2>
             </div>
             <div class="quick-filters">
-              <input id="search" type="search" aria-label="搜索型号或处理器" placeholder="搜索型号、品牌或处理器">
+              <input id="search" type="search" aria-label="搜索型号或处理器" placeholder="型号、品牌别名、年款或处理器">
               <button id="filter-toggle" type="button" aria-controls="filter-panel" aria-expanded="false">全部筛选 <span id="active-filter-count">0</span></button>
               <span class="sku-hint">点型号看待核项和来源</span>
             </div>
@@ -134,6 +134,25 @@
             </details>
             <label class="check-row" id="empty-columns"><input type="checkbox" id="show-empty">显示空列 <span id="empty-count"></span></label>
           </div>
+          <details id="audit-panel" class="audit-panel">
+            <summary>字段覆盖与导出</summary>
+            <div class="audit-actions">
+              <strong id="audit-count" aria-live="polite"></strong>
+              <label>排序<select id="audit-sort"><option value="">默认顺序</option><option value="missing">缺失最多</option><option value="conflict">待核最多</option><option value="agreed">互证最多</option></select></label>
+              <button type="button" data-export-audit="summary">导出汇总 CSV</button>
+              <button type="button" data-export-audit="detail">导出明细 CSV</button>
+            </div>
+            <p>按所有命中配置统计，翻页不改变结果。单平台和多平台只计日期有效、关联到本款商品页的读数。多个平台记录同值、与当前值相符且该字段无冲突时，计入同值互证。</p>
+            <p>比例以命中配置数为分母。厂商核对只计有效的具体配置证据。档案补证指按原日期恢复的同款原始记录，容量可能来自独立商品标题。被替代的历史值只在明细中保留。日期按北京时间显示。</p>
+            <div id="audit-grid" tabindex="0" role="region" aria-label="字段统计表，可横向滚动"></div>
+          </details>
+          <nav id="pager" aria-label="筛选结果分页" hidden>
+            <span id="page-range" aria-live="polite"></span>
+            <label>每页<select id="page-size"><option>25</option><option selected>50</option><option>100</option><option value="0">全部</option></select></label>
+            <button type="button" id="page-prev">上一页</button>
+            <select id="page-number" aria-label="选择页码"></select>
+            <button type="button" id="page-next">下一页</button>
+          </nav>
           <div id="status" class="status" role="status">正在加载最新发布数据…</div>
           <div id="table-view" class="table-shell" hidden>
             <table>

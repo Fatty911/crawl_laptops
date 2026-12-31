@@ -25,6 +25,101 @@ def check():
     return run
 
 
+def test_explicit_year_aliases_and_ime_commit_only_once(check):
+    check(r"""
+    const row={title:"微星 泰坦16 AI 2025(Ultra 7 255HX/16GB/1TB/RTX5070Ti)",brand:"微星",
+      source_product_id:"80013",listing_evidence:{PConline:{source_product_id:"915627"}}};
+    for(const q of ["MSI泰坦16","微星 泰坦16 25年款","MSI 255HX 5070Ti","915627","８００１３","２５款"]){
+      assert(matchesSearch(row,q),q);
+    }
+    assert(!matchesSearch(row,"26年款"));
+    assert(!matchesSearch(row,"HP"));
+    assert(matchesSearch({title:"HP(惠普)暗影精灵 16",brand:"惠普"},"惠普暗影精灵"));
+    assert(matchesSearch({title:"Acer宏碁 暗影骑士",brand:"宏碁"},"Acer 暗影骑士"));
+    assert(!matchesSearch({title:"测试本 16"},"2016"));
+    const events={},values=[];
+    const input={value:"",addEventListener(k,fn){events[k]=fn;}};
+    bindSearch(input,()=>{state.filters.search=input.value;values.push(input.value);});
+    events.compositionstart();
+    input.value="wei";events.input({isComposing:true});
+    assert.equal(values.length,0);
+    input.value="微星";events.compositionend();events.input({});
+    assert.deepEqual(values,["微星"]);
+    state.filters.search="";events.input({});
+    assert.equal(values.length,2);
+    """)
+
+
+def test_page_windows_and_audit_respect_row_scope_dates_and_csv_safety(check):
+    check(r"""
+    assert.deepEqual(pageWindow(433,12,50),{page:9,count:9,first:400,end:433});
+    assert.equal(pageWindow(0,5,50).end,0);
+    assert.deepEqual(pageWindow(433,3,0),{page:1,count:1,first:0,end:433});
+    const zol="https://detail.zol.com.cn/notebook/index333.shtml";
+    const pc="https://product.pconline.com.cn/notebook/msi/444.html";
+    const z={source:"ZOL",url:zol,value:2,checked_at:"2026-12-01T00:00:00Z"};
+    const b={...z,source:"PConline",url:pc};
+    const row={title:"=1+1",source_url:zol,atomic_source_names:["ZOL","PConline"],source_urls:{ZOL:zol,PConline:pc},
+      keyboard_backlight:false,weight_kg:2,field_evidence:{weight_kg:[z,z,b]},
+      field_history:{weight_kg:[{...z,value:2.1,checked_at:"2026-11-01T00:00:00Z"}]}};
+    const data=coverage([row,{}, {...row,conflicts:{weight_kg:"有差异"}}]);
+    assert.equal(data.length,25);
+    const rec=data.find(r=>r.key==="weight_kg");
+    assert.deepEqual([rec.multiple,rec.agreed,rec.missing,rec.conflict],[2,1,1,1]);
+    assert.equal(data.find(r=>r.key==="keyboard_backlight").missing,1);
+    const totals=auditCSV([row],false);
+    assert(totals.startsWith("\ufeff") && totals.includes("100.0%"));
+    const details=auditCSV([row],true);
+    assert(details.includes("'=1+1") && details.includes("2.1") && details.includes(pc));
+    assert(csvCell(" \u200b＋123").startsWith("\"'"));
+    assert.equal(csvCell('a"b'),'"a""b"');
+    row.field_evidence.weight_kg=[z,{...b,url:zol},{...b,checked_at:"2026-12-29T00:00:00Z"},
+      {...b,checked_at:"invalid"},{...b,url:"https://example.invalid/x"}];
+    const reread=auditField(row,"weight_kg",new Set());
+    assert(!reread.agreed && reread.platforms.size===1);
+    assert(!auditCSV([row],true).includes("example.invalid"));
+    const withArchive={...row, fetched_at:z.checked_at, field_evidence:{weight_kg:[b]},
+      archive_evidence:{checked_at:z.checked_at,readings:{weight_kg:{...z,raw:"源站存档 2 kg"}}}};
+    assert(auditField(withArchive,"weight_kg",new Set()).agreed);
+    assert(auditCSV([withArchive],true).includes("源站存档 2 kg"));
+    withArchive.fetched_at="2026-12-02T00:00:00Z";
+    assert(!auditField(withArchive,"weight_kg",new Set()).agreed);
+    """)
+
+
+def test_release_verification_retries_mixed_files_and_rejects_bad_manifests(check):
+    check(r"""
+    (async()=>{
+      const {createHash,webcrypto}=require("node:crypto");
+      const digest=x=>createHash("sha256").update(x).digest("hex");
+      const data=JSON.stringify({count:1,items:[{brand:"测试"}]})+"\n", config='{"defaults":{},"forced":{}}';
+      const m={files:{latestJson:"data/latest.json",filterConditions:"data/filter_conditions.json"},
+        rowCount:1,latestSha256:digest(data),filterSha256:digest(config)};
+      let calls=0;
+      const source=(obj,bad)=>async (path,options)=>{
+        calls++;
+        assert.equal(options.redirect,"error");
+        const name=path.split("?")[0];
+        assert(["data/manifest.json",m.files.latestJson,m.files.filterConditions].includes(name));
+        const bytes=name==="data/manifest.json"?JSON.stringify(obj):name===m.files.latestJson?data:config;
+        return {ok:true,arrayBuffer:async()=>new TextEncoder().encode(bytes+(bad(path)?" ":"")).buffer};
+      };
+      assert.equal((await readRelease(source(m,p=>p===m.files.latestJson),webcrypto.subtle)).payload.count,1);
+      assert.equal(calls,6);
+      for(const variant of [{...m,rowCount:2},{...m,filterSha256:"a".repeat(64)},{...m,files:{}},
+        {...m,assetHashes:{"data/latest.json":m.latestSha256,"data/filter_conditions.json":"b".repeat(64)}}]) {
+        calls=0;
+        await assert.rejects(readRelease(source(variant,()=>false),webcrypto.subtle),/校验未通过/);
+        assert.equal(calls,6);
+      }
+      await assert.rejects(readRelease(source(m,p=>p.includes("filter_conditions")),webcrypto.subtle));
+      const legacy={...m,filterSha256:undefined,assetHashes:{
+        "data/latest.json":m.latestSha256,"data/filter_conditions.json":m.filterSha256}};
+      await readRelease(source(legacy,()=>false),webcrypto.subtle);
+    })();
+    """)
+
+
 def test_quote_scope_is_shared_by_budget_sort_display_and_details(check):
     check("""
     const retail={kind:'retail',source:'JD',price:6200,checked_at:'2026-11-25T00:00:00Z'};

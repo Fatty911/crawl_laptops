@@ -630,7 +630,8 @@ footer {
   .result-toolbar { align-items: flex-start; gap: 16px; }
   .toolbar-actions { align-items: stretch; }
   .toolbar-actions select { min-width: 0; }
-  .view-switch button[data-view="table"] { display: none; }
+  .toolbar-actions { flex-wrap:wrap; }
+  .view-switch { align-self:center; margin-left:auto; }
   .result-toolbar h2 { font-size: 12px; }
   .result-toolbar h2 strong { font-size: 24px; }
   .card-grid { grid-template-columns: 1fr; }
@@ -653,6 +654,7 @@ footer {
   .result-toolbar { display: block; }
   .toolbar-actions { margin-top: 12px; }
   .toolbar-actions label { flex: 1; }
+  .toolbar-actions .sort-builder { flex:1 0 100%; }
 }
 
 
@@ -692,7 +694,7 @@ footer {
   .quick-filters input { max-width:320px; }
 }
 @media (max-width: 780px) {
-  .view-switch { display:none; }
+  .view-switch button { padding:6px 10px; }
   .core-filters, .common-filters { padding:9px 12px; }
   .core-heading h2 button { min-height:28px; }
   .core-fields select { max-width:100%; }
@@ -782,4 +784,36 @@ footer {
   .core-fields { grid-template-columns:repeat(2, minmax(0, 1fr)); }
   .core-fields .check-row { grid-column:auto; }
   .hero-stats span { font-size:10px; }
+}
+
+/* Separate field coverage for the full filtered set, outside the SKU disclosure. */
+.audit-panel, #pager { padding:10px 16px; border-bottom:1px solid var(--line); font-size:13px; }
+.audit-panel { background:#fbfcf8; color:var(--green); }
+.audit-panel summary { cursor:pointer; font-weight:650; }
+.audit-panel p { margin:6px 0; font-size:12px; line-height:1.6; color:var(--muted); }
+.audit-actions, #pager { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.audit-actions { margin:12px 0 8px; }
+.audit-actions strong, #page-range { margin-right:auto; }
+.audit-actions :is(button,select), #pager :is(button,select) {
+  width:auto; min-height:32px; padding:5px 9px; border-radius:7px; border:1px solid var(--line);
+  color:var(--green); background:white; cursor:pointer; font:inherit;
+}
+.audit-actions select, #page-size { margin-left:6px; }
+#pager button[aria-disabled="true"], .audit-actions button:disabled { opacity:.5; cursor:default; }
+.audit-actions button:enabled:hover, #pager button[aria-disabled="false"]:hover { background:var(--acid); }
+#audit-grid { margin-top:12px; overflow:auto; max-height:420px; border:1px solid var(--line); border-radius:10px; }
+#audit-grid table { border-collapse:separate; border-spacing:0; background:white; min-width:855px; }
+#audit-grid :is(th,td) { text-align:right; font-size:12px; padding:9px 12px; white-space:nowrap; }
+#audit-grid th { position:sticky; background:#edf3e7; }
+#audit-grid tbody th { top:auto; }
+#audit-grid thead th { top:0; z-index:2; }
+#audit-grid th:first-child { left:0; text-align:left; }
+#audit-grid thead th:first-child { z-index:3; }
+#audit-grid tbody tr:hover td { background:#f5f9ef; }
+@media(max-width:640px){
+  #pager, .audit-panel { padding:10px 12px; }
+  #pager, .audit-actions { gap:6px; font-size:12px; }
+  #page-range, .audit-actions strong { flex-basis:100%; }
+  #pager :is(button,select), .audit-actions :is(button,select) { padding:6px; min-height:36px; }
+  #pager label { margin-right:auto; }
 }

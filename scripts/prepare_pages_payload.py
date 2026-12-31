@@ -113,6 +113,7 @@ def main() -> int:
         if payload.get(field):
             manifest[field] = payload[field]
     manifest["latestSha256"] = hashlib.sha256((docs_data / "latest.json").read_bytes()).hexdigest()
+    manifest["filterSha256"] = hashlib.sha256((docs_data / "filter_conditions.json").read_bytes()).hexdigest()
     (docs_data / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n",
         encoding="utf-8",
