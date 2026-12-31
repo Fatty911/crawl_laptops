@@ -108,6 +108,50 @@ def test_series_empty_columns_and_scoped_reset(check):
     """)
 
 
+def test_sku_only_discloses_open_questions_in_both_views(check):
+    check(r"""
+    const url='https://detail.zol.com.cn/notebook/index345.shtml';
+    const reading={source:'ZOL',url,value:2.1,checked_at:'2026-12-18T00:00:00Z'};
+    const clean={title:'样机',atomic_source_names:['ZOL'],source_urls:{ZOL:url},
+      evidence:{cpu:'CPU原文',numeric_keypad:'键盘说明'},
+      field_evidence:{cpu:[{...reading,raw:'无关读数'}],weight_kg:[reading,reading]},
+      comparison_notes:{ports:'接口说明'},weight_kg:2.2,
+      offers:[{kind:'reference',price:6400,url},{kind:'historical',price:5500,url}]};
+    const mixed={...clean,conflicts:{weight_kg:'来源读数不同'}};
+    for (const item of [clean,mixed]) {
+      state.skuIds.set(item,0);
+      state.expandedSkus.add(0);
+      for (const view of ['table','card']) {
+        const html=skuSources(item,view);
+        assert(html.includes(url) && !html.includes('offer-details'));
+        for(const phrase of ['CPU原文','键盘说明','无关读数','接口说明','历史价']) assert(!html.includes(phrase));
+        assert.equal(html.includes('field-proof'),item===mixed);
+        assert.equal(html.includes('来源读数不同'),item===mixed);
+      }
+      assert(priceCell(item).includes('查看 2 条报价'));
+    }
+    assert.equal(fieldDetails(clean),'');
+    assert.equal((fieldDetails(mixed).match(/2\.1</g)||[]).length,1);
+    assert.equal(issueGroups({gpu_conflict:true}).length,1);
+    assert(fieldDetails({dedicated_gpu_state:'conflict'}).includes('显卡信息不一致'));
+    const gpu={conflicts:{dedicated_gpu:'独显有差异',gpu:'型号有差异',cpu:'处理器不同'}};
+    assert.equal(issueGroups(gpu).length,2);
+    assert(tags(gpu).includes('2 项待核'));
+    const details=fieldDetails(gpu);
+    assert.equal(details.split('<dt>').length-1,2);
+    for(const reason of Object.values(gpu.conflicts)) assert(details.includes(reason));
+    assert(!fieldDetails({dedicated_gpu_state:'optional'}));
+    const kbd={conflicts:{numeric_keypad:'需确认键盘'},evidence:{
+      numeric_keypad_fact:'全键盘 <未写明>',numeric_keypad_fact_url:'https://www.hpstore.cn/test.html',
+      keyboard_backlight_fact:'另一个字段'}};
+    const proof=fieldDetails(kbd);
+    assert(proof.includes('全键盘 &lt;未写明&gt;') && proof.includes('href="https://www.hpstore.cn/test.html"'));
+    assert(!proof.includes('另一个字段') && !fieldDetails({...kbd,conflicts:{}}));
+    kbd.evidence.numeric_keypad_fact_url='https://www.hpstore.cn/token=HIDDEN';
+    assert(!fieldDetails(kbd).includes('HIDDEN'));
+    """)
+
+
 def test_independent_listing_and_field_sources(check):
     check("""
     const zol='https://detail.zol.com.cn/notebook/index123.shtml', pc='https://product.pconline.com.cn/asus/456.html';
@@ -215,6 +259,35 @@ def test_official_matching_retains_disagreements_without_promoting_family_or_sta
       assert(content.includes('样机 &lt;em&gt;') && content.includes('&lt;img') && !content.includes('<img'));
       assert(content.includes('&amp; 核对') && content.includes('2026-12-23') && !content.includes('官网键盘核验'));
     }
+    const only={...row,conflicts:{},manufacturer_evidence:{weight_kg:fact}};
+    await bindManufacturerEvidence([only]);
+    assert(commonMatches(only,{proof:'conflict'}));
+    assert(fieldDetails(only).includes('与官网有分歧'));
+    assert(!fieldDetails(only).includes("显卡信息不一致"));
+    for(const variant of [stale,{...fact,status:'confirmed'},{...fact,status:'family_only'},
+      {...fact,scope:'series'},{...fact,status:'ambiguous'},{...fact,binding:''}]){
+      only.manufacturer_evidence.weight_kg=variant;
+      assert(!commonMatches(only,{proof:'conflict'}));
+      assert.equal(fieldDetails(only),'');
+      assert(!sourceList(only).includes('maker-reading'));
+    }
+    for(const key of ["gpu","dedicated_gpu"]){
+      const candidate={...row,conflicts:{},gpu:"RTX 5060",dedicated_gpu:true,manufacturer_evidence:{}};
+      candidate.manufacturer_evidence[key]={...fact,binding:bind(candidate),value:key==="gpu"?"RTX 5070":"无独显"};
+      await bindManufacturerEvidence([candidate]);
+      assert.deepEqual(pendingFields(candidate),[key]);
+      assert(hardwareMatches(hardwareChoices(candidate),{gpuType:"conflict"}));
+      assert(!hardwareMatches(hardwareChoices(candidate),{gpuType:"dedicated"}));
+      assert(commonMatches(candidate,{proof:'conflict'}) && tags(candidate).includes("显卡待核"));
+      candidate.manufacturer_evidence[key].status="confirmed";
+      assert(hardwareMatches(hardwareChoices(candidate),{gpuType:"dedicated"}));
+      assert(!fieldDetails(candidate));
+    }
+    only.manufacturer_evidence.weight_kg={...fact,status:'confirmed'};
+    assert(sourceList(only).includes(url));
+    only.conflicts={weight_kg:'历史差异待核'};
+    assert(fieldDetails(only).includes('历史差异待核'));
+    assert(!fieldDetails(only).includes('官网核对一致'));
     row.title='改变后的配置'; assert(!makerStatus(fact,row));
     })();
     """)

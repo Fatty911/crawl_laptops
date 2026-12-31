@@ -758,7 +758,14 @@ footer {
 .offer-details strong { margin-inline-start:12px; font-size:16px; color:var(--green); }
 .offer-details small { display:block; margin-top:6px; color:var(--muted); font-size:11px; }
 .field-proof dt { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:4px; font-weight:700; color:var(--green); }
-.field-proof dt small { color:var(--muted); font-size:11px; font-weight:400; }
+.field-proof dd small { color:var(--muted); font-size:11px; font-weight:400; }
+.field-proof dd + dd { border-top:1px solid var(--line); margin-top:8px; padding-top:8px; }
+.sku-sources .field-proof { margin:0 0 10px; }
+.sku-quotes { margin-top:6px; font-size:12px; overflow-wrap:anywhere; }
+.sku-quotes summary { cursor:pointer; color:var(--green); }
+.sku-quotes .offer-details { margin-top:6px; grid-template-columns:minmax(0, 1fr); }
+.sku-quotes .offer-details div { padding:6px; }
+.sku-quotes .offer-details strong { display:block; margin:3px 0; font-size:14px; }
 .field-proof .proof-note, .maker-reading span { display:block; margin:3px 0; line-height:1.55; }
 .field-proof .conflict { display:inline-block; margin-top:3px; }
 .field-proof .maker-reading { background:#f0f6e9; padding:7px; border-radius:4px; }

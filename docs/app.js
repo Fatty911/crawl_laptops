@@ -174,16 +174,27 @@
   const multiLinked = item => linkCount(item) >= 2;
   const official = item => item.official_verified === true || (item.keyboard_fact_sources || []).some(s => typeof s === "string" && s.trim());
   const gpuConflict = item => item.gpu_conflict === true || item.dedicated_gpu_state === "conflict" ||
-    Boolean(item.conflicts?.gpu || item.conflicts?.dedicated_gpu);
-  const disputed = item => gpuConflict(item) || Object.keys(item.conflicts || {}).length > 0;
+    Boolean(item.conflicts?.gpu || item.conflicts?.dedicated_gpu) ||
+    ["gpu", "dedicated_gpu"].some(key => makerStatus(item.manufacturer_evidence?.[key], item) === "disagrees");
+  const disputed = item => pendingFields(item).length > 0;
 
   const disputeLabels = {
     cross_source: "跨平台分歧", within_source: "同一平台矛盾", historical: "涉及历史记录", uncertain: "口径待确认",
   };
   function pendingFields(item) {
-    const keys = Object.keys(item.conflicts || {});
-    if (gpuConflict(item) && !keys.includes("gpu") && !keys.includes("dedicated_gpu")) keys.push("gpu");
-    return keys;
+    const keys = new Set(Object.keys(item.conflicts || {}).filter(key => item.conflicts[key]));
+    for (const [key, fact] of Object.entries(item.manufacturer_evidence || {})) {
+      if (makerStatus(fact, item) === "disagrees") keys.add(key);
+    }
+    if (!keys.has("gpu") && !keys.has("dedicated_gpu") && gpuConflict(item)) keys.add("gpu");
+    return [...keys];
+  }
+  function issueGroups(item) {
+    // Report the GPU model and independent/discrete flag as one issue, as in the audit.
+    const keys = pendingFields(item);
+    const paired = keys.includes("gpu") && keys.includes("dedicated_gpu");
+    return keys.filter(key => !paired || key !== "dedicated_gpu")
+      .map(key => paired && key === "gpu" ? ["gpu", "dedicated_gpu"] : [key]);
   }
   function disputeKind(item, key) {
     const kind = item.conflict_kinds?.[key];
@@ -316,12 +327,19 @@
         : `<span>${label} · 暂无可确认的商品链接</span>`;
       return `<li>${content}${caption ? `<small>${caption}</small>` : ""}</li>`;
     }).join("");
-    return `<div class="source-list"><strong>数据来源</strong><ul>${links || "<li>暂无可确认的商品链接</li>"}</ul></div>` +
-      offerDetails(item) + fieldDetails(item);
+    // As in the car catalogue, keep primary references available even without conflicts.
+    const documents = new Set();
+    for (const fact of Object.values(item.manufacturer_evidence || {})) {
+      const status = makerStatus(fact, item);
+      if (status && status !== "expired" && status !== "disagrees") documents.add(fact.url);
+    }
+    const refs = [...documents].map(url =>
+      `<li><a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">厂商规格 ↗</a></li>`).join("");
+    return fieldDetails(item) +
+      `<div class="source-list"><strong>来源</strong><ul>${links || "<li>暂无可确认的商品链接</li>"}${refs}</ul></div>`;
   }
 
-  function offerDetails(item) {
-    const rows = offersFor(item).filter(row => state.filters.priceMode !== "recent" || recent(row));
+  function offerDetails(item, rows = visibleOffers(item)) {
     if (!rows.length) return "";
     return `<section class="offer-details" aria-label="分来源报价">${rows.map(row => {
       const kind = Object.hasOwn(priceKinds, row.kind) ? priceKinds[row.kind] : "报价";
@@ -329,6 +347,17 @@
       const source = evidenceLink(row.url, row.source || "查看来源");
       return `<div><span>${label}</span><strong>${money(row.price)}</strong><small>${source} · ${escapeHtml(row.checked_at ? observationDate(row.checked_at) : "核价日期未知")}</small></div>`;
     }).join("")}</section>`;
+  }
+
+  function visibleOffers(item) {
+    return offersFor(item).filter(row => state.filters.priceMode !== "recent" || recent(row));
+  }
+
+  function priceCell(item) {
+    const rows = visibleOffers(item);
+    const more = rows.length > 1
+      ? `<details class="sku-quotes"><summary>查看 ${rows.length} 条报价</summary>${offerDetails(item, rows)}</details>` : "";
+    return `<span class="price">${money(quote(item))}</span><span class="subtle">${priceLabel(item)}</span>${more}`;
   }
 
   function factText(value) {
@@ -349,39 +378,40 @@
   }
 
   function fieldDetails(item) {
-    const observations = item.field_evidence || {};
-    const pending = new Set(pendingFields(item));
-    const maker = item.manufacturer_evidence || {};
-    const fields = new Set([...pending, ...Object.keys(maker).filter(key => makerStatus(maker[key],item)),
-      ...Object.keys(item.comparison_notes || {}), ...Object.keys(observations)]);
-    for (const key of ["numeric_keypad", "keyboard_backlight", "cpu", "gpu"]) {
-      if (item.evidence?.[key] || item.evidence?.[key + "_fact"]) fields.add(key);
-    }
-    if (!fields.size) return "";
-    const rows = [...fields].map(key => {
-      const readings = Array.isArray(observations[key]) ? observations[key] : [];
-      const notes = readings.map(o => {
-        const date = o.checked_at ? " · " + observationDate(o.checked_at) : "";
-        const reading = o.raw && o.raw !== o.value ? factText(o.value) + " · " + factText(o.raw) : factText(o.value ?? o.raw);
-        return `<li>${evidenceLink(o.url, (o.source || "来源") + date)}　${escapeHtml(reading)}</li>`;
-      });
-      if (!notes.length && item.evidence?.[key]) notes.push(`<li>原文　${escapeHtml(factText(item.evidence[key]))}</li>`);
-      const fact = item.evidence?.[key + "_fact"];
-      if (fact && !readings.some(o => o.source === "品牌官网")) {
-        notes.push(`<li>${evidenceLink(item.evidence[key + "_fact_url"], "官网")}　${escapeHtml(fact)}</li>`);
-      }
-      const reason = item.conflicts?.[key] || "显卡信息不一致";
-      const warning = pending.has(key) ? `<span class="conflict">${disputeLabels[disputeKind(item, key)]} · 待核</span>
-        <span class="proof-note">${escapeHtml(reason)}</span>` : "";
-      const comparison = item.comparison_notes?.[key];
-      const value = item[key] == null ? "未确认" : "采用 " + escapeHtml(factText(item[key]));
-      const n = traceCount(item, readings);
-      return `<div><dt>${escapeHtml(fieldLabel(key))}<small>${n} 个可追溯平台</small></dt>
-        <dd>${warning}${value}
-        ${comparison ? `<span class="proof-note">${escapeHtml(comparison)}</span>` : ""}
-        <ul>${makerDetail(maker[key],item)}${notes.join("")}</ul></dd></div>`;
+    const groups = issueGroups(item);
+    if (!groups.length) return "";
+    const rows = groups.map(keys => {
+      const fields = keys.map(key => {
+        const entries = item.field_evidence?.[key];
+        const readings = Array.isArray(entries) ? entries.filter(Boolean) : [];
+        const notes = new Set(readings.map(o => {
+          const date = o.checked_at ? " · " + observationDate(o.checked_at) : "";
+          const reading = o.raw && o.raw !== o.value ? factText(o.value) + " · " + factText(o.raw) : factText(o.value ?? o.raw);
+          return `<li>${evidenceLink(o.url, (o.source || "来源") + date)}　${escapeHtml(reading)}</li>`;
+        }));
+        if (!notes.size && item.evidence?.[key]) notes.add(`<li>原文　${escapeHtml(factText(item.evidence[key]))}</li>`);
+        const original = item.evidence?.[key + "_fact"];
+        if (original && !readings.some(o => o.source === "品牌官网")) {
+          notes.add(`<li>${evidenceLink(item.evidence[key + "_fact_url"], "官网")}　${escapeHtml(factText(original))}</li>`);
+        }
+        const fact = item.manufacturer_evidence?.[key];
+        const mismatch = makerStatus(fact, item) === "disagrees";
+        const reason = item.conflicts?.[key] || (mismatch ? "商品参数与厂商的具体配置不一致" : "显卡信息不一致");
+        const comparison = item.comparison_notes?.[key];
+        const value = item[key] == null ? "未确认" : "采用 " + escapeHtml(factText(item[key]));
+        const details = (mismatch ? makerDetail(fact, item) : "") + [...notes].join("");
+        return `<dd data-issue-field="${escapeHtml(key)}">
+          ${keys.length > 1 ? `<strong>${escapeHtml(fieldLabel(key))} · </strong>` : ""}${value}
+          <span class="proof-note">${escapeHtml(reason)}</span>
+          ${comparison ? `<span class="proof-note">${escapeHtml(comparison)}</span>` : ""}
+          <small>${traceCount(item, readings)} 个可追溯平台</small>
+          ${details ? `<ul>${details}</ul>` : ""}</dd>`;
+      }).join("");
+      const kinds = new Set(keys.map(key => disputeLabels[disputeKind(item, key)]));
+      return `<div><dt>${keys.length > 1 ? "显卡" : escapeHtml(fieldLabel(keys[0]))}
+        <span class="conflict">${[...kinds].join("、")} · 待核</span></dt>${fields}</div>`;
     });
-    return `<dl class="field-proof">${rows.join("")}</dl>`;
+    return `<dl class="field-proof" aria-label="待核参数">${rows.join("")}</dl>`;
   }
 
   function skuButton(item, view) {
@@ -417,7 +447,8 @@
     if (states.has("disagrees")) values.push(["官网有分歧", "conflict"]);
     else if (states.has("confirmed")) values.push(["官网参数吻合", "verified"]);
     else if (states.size) values.push([makerLabels[states.values().next().value], ""]);
-    if (disputed(item) && !gpuConflict(item)) values.push(["参数待核", "conflict"]);
+    const count = issueGroups(item).length;
+    if (count) values.push([count + " 项待核", "conflict"]);
     return `<div class="tag-row">${values.map(([text, kind]) =>
       `<span class="tag ${kind}">${text}</span>`).join("")}</div>`;
   }
@@ -436,7 +467,7 @@
       <td>${display(item.storage_gb, "GB")}<span class="subtle">${display(item.storage_protocol)}${item.storage_slots ? " · " + display(item.storage_slots, " 插槽") : ""}</span></td>
       <td>${display(item.battery_wh, "Wh")}</td>
       <td>${portSummary(item)}</td>
-      <td><span class="price">${money(quote(item))}</span><span class="subtle">${priceLabel(item)}</span></td>
+      <td>${priceCell(item)}</td>
       <td>${sourceBadges(item)}<span class="subtle">榜单 #${display(item.source_rank)}</span></td>
     </tr>${skuSources(item, "table")}`;
   }
@@ -500,7 +531,7 @@
     return `<article data-sku="${state.skuIds.get(item)}" class="laptop-card ${multi ? "multi-source" : ""}">
       <div class="card-top"><div>${skuButton(item, "card")}
       <span class="subtle">${escapeHtml(item.brand || "")} · 综合榜 #${display(item.source_rank)}</span></div>
-      <div class="card-quote"><span class="price">${money(quote(item))}</span><small class="subtle">${priceLabel(item)}</small></div></div>
+      <div class="card-quote">${priceCell(item)}</div></div>
       ${tags(item)}
       <div class="card-specs">
         <div><span>处理器</span><strong>${display(item.cpu)}</strong></div>
