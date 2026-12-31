@@ -12,6 +12,8 @@ REPO = "Fatty911/crawl_laptops"
 HOSTS = {"ZOL": "detail.zol.com.cn", "JD": "item.jd.com", "PConline": "product.pconline.com.cn"}
 MIN_ROWS, MAX_ROWS, BACKFILL = 50, 120, 600
 MAX_BYTES = 12 * 1024 * 1024
+PC_SERIES_LIMIT, PC_SIBLING_LIMIT = 6, 16
+PC_CATALOG_PAGES, PC_CATALOG_SERIES, PC_CATALOG_DETAILS = 8, 6, 12
 ASSET = "rankings.json"
 SITES = ("nbs.jiucai.eu.org", "nbs2.jiucai.eu.org", "nbs3.jiucai.eu.org")
 BEIJING = timezone(timedelta(hours=8))
@@ -80,6 +82,8 @@ def check_rows(source, rows, *, archive=False):
         raise ValueError(f"{source}: incomplete or oversized source")
     seen = set()
     for row in rows:
+        if "catalog_proof" in row or "series_proof" in row:
+            raise ValueError("unranked observation has a rank")
         key = row.get("source_product_id")
         if (not isinstance(key, str) or not key.strip() or key in seen
                 or row.get("source") != source or row.get("atomic_source_names") != [source]
@@ -92,12 +96,12 @@ def check_rows(source, rows, *, archive=False):
 
 def series_members(rows):
     """Validate rankless siblings separately. Neither estimates nor padding count as observations."""
-    from scripts.pc_series import valid_proof
+    from scripts.pc_series import valid_proof, valid_catalog
     known = {r["source_product_id"] for r in rows}
     variants = []
     for parent in rows:
         children = parent.get("pc_siblings", [])
-        if not isinstance(children, list) or len(children) + len(variants) > 8:
+        if not isinstance(children, list) or len(children) + len(variants) > PC_SIBLING_LIMIT:
             raise ValueError("invalid series detail budget")
         for child in children:
             if (parent.get("gap_target") is not True or parent.get("crawl_warning") or parent.get("cache_fallback")
@@ -111,9 +115,42 @@ def series_members(rows):
                 raise ValueError("invalid series detail or duplicate product")
             known.add(child["source_product_id"])
             variants.append(child)
+    catalogs = [r for r in rows if "pc_catalog" in r]
+    if catalogs:
+        children = catalogs[0]["pc_catalog"]
+        if (len(catalogs)!=1 or not isinstance(children,list) or not 1<=len(children)<=PC_CATALOG_DETAILS
+                or len(rows)<MIN_ROWS):
+            raise ValueError("invalid catalogue detail budget")
+        pages, via_series = {}, {}
+        for child in children:
+            if not valid_catalog(child) or child["source_product_id"] in known:
+                raise ValueError("invalid catalogue proof or duplicate product")
+            proof = child["catalog_proof"]
+            if "series_proof" in child:
+                url = child["series_url"]
+                if via_series.setdefault(url, child["series_proof"]["sha256"]) != child["series_proof"]["sha256"]:
+                    raise ValueError("inconsistent catalogue series")
+            if pages.setdefault(proof["url"],proof["sha256"]) != proof["sha256"]:
+                raise ValueError("inconsistent catalogue page")
+            known.add(child["source_product_id"])
+            variants.append(child)
+        if len(pages)>PC_CATALOG_PAGES or len(via_series)>PC_CATALOG_SERIES:
+            raise ValueError("excessive catalogue pages")
     if len(variants) + len(rows) > MAX_ROWS:
         raise ValueError("series observations exceed the PConline batch budget")
     return variants
+
+
+def check_catalog_times(variants, started, cycle, now):
+    for row in variants:
+        if "catalog_proof" not in row:
+            continue
+        card = datetime.fromisoformat(row["catalog_proof"]["checked_at"])
+        observed = datetime.fromisoformat(row.get("fetched_at") or "")
+        series = datetime.fromisoformat(row["catalog_proof"]["series_at"]) if "series_proof" in row else card
+        if (not card.tzinfo or not observed.tzinfo or not series.tzinfo or not started<=card<=series<=observed<=now
+                or observed.astimezone(BEIJING).strftime("%Y%m%d")!=cycle):
+            raise ValueError("stale catalogue observation")
 
 
 def check_batch(data, expected, cycle, commit):
@@ -140,14 +177,12 @@ def check_batch(data, expected, cycle, commit):
         raise ValueError("missing source accounting")
     for source, rows in sources.items():
         check_rows(source, rows)
-        if any("series_proof" in r for r in rows):
-            raise ValueError("series observations cannot carry a ranking")
-        if any("pc_siblings" in r for r in rows):
+        if any("pc_siblings" in r or "pc_catalog" in r for r in rows):
             if source != "PConline" or batch.get("kind") != "gap":
                 raise ValueError("series observations require a PConline gap batch")
-            series_members(rows)
+            check_catalog_times(series_members(rows), started, cycle, datetime.now(timezone.utc))
             parents = [r for r in rows if r.get("pc_siblings")]
-            if len({r["series_url"] for r in parents}) > 3:
+            if len({r["series_url"] for r in parents}) > PC_SERIES_LIMIT:
                 raise ValueError("too many PConline series")
             for parent in parents:
                 seed_time = datetime.fromisoformat(parent.get("fetched_at") or "")

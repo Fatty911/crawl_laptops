@@ -5,7 +5,7 @@ import time
 
 import requests
 
-from scripts.aws_batch import BEIJING, GAP_START, check_rows, series_members
+from scripts.aws_batch import BEIJING, GAP_START, check_rows, series_members, PC_SERIES_LIMIT, check_catalog_times
 from scripts import pc_focus
 
 PRODUCT = re.compile(r"https://product\.pconline\.com\.cn/notebook/[a-z0-9_-]+/([1-9][0-9]{0,19})\.html")
@@ -32,8 +32,9 @@ def verify(part, day, now=None):
     if len({r["source_rank"] for r in rows}) != len(rows):
         raise ValueError("duplicate supplemental rank")
     children = series_members(rows)
+    check_catalog_times(children,started,day,now)
     if (sum(r.get("gap_target") is True for r in rows) > DETAILS
-            or len({r["series_url"] for r in rows if r.get("pc_siblings")}) > 3):
+            or len({r["series_url"] for r in rows if r.get("pc_siblings")}) > PC_SERIES_LIMIT):
         raise ValueError("excessive supplemental targets")
     for row in rows:
         if ("series_proof" in row or type(row.get("gap_target")) is not bool
@@ -56,7 +57,7 @@ def verify(part, day, now=None):
             if (not checked.tzinfo or not started <= checked <= stamp
                     or row.get("price_url") not in (row["source_url"], spec)):
                 raise ValueError("unbound supplemental quote")
-    if not any(r.get("gap_target") and not r.get("crawl_warning") and r.get("spec_url") for r in rows):
+    if not any(r.get("gap_target") and not r.get("crawl_warning") and r.get("spec_url") for r in rows + children):
         raise ValueError("no independent detail page")
     return rows
 
@@ -124,9 +125,9 @@ def capture(directory, items, pacer, deadline):
                 rows.append(dict(card, gap_target=False, crawl_warning="ranking_only",
                                  fetched_at=datetime.now(timezone.utc).isoformat()))
         worker.check_live()
-        rows = pc_siblings.collect(session, rows, items, focus, deadline, slot=slot)
+        rows = pc_siblings.collect(session, rows, items, focus, deadline, slot=slot, check_live=worker.check_live)
     part = dict(started=start, rows=rows)
     verify(part, day)
     print("supplemental ranked", len(cards), "kept", len(rows),
-          "targeted", sum(r["gap_target"] for r in rows), "series", len(series_members(rows)), flush=True)
+          "targeted", sum(r["gap_target"] for r in rows), "unranked", len(series_members(rows)), flush=True)
     return part

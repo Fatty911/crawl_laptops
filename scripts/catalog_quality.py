@@ -137,6 +137,21 @@ def remember_offer(item, price, url, timestamp, source, *, archive=False):
     return True
 
 
+def _remember_history(item, field, entry):
+    """Keep up to three superseded dated readings per bound field and platform, outside current evidence."""
+    source, url = entry.get("source"), entry.get("url")
+    if (field not in IDENTIFIERS+KEYBOARD+SUPPLEMENT or not source or owner(url)!=source
+            or item.get("source_urls",{}).get(source)!=url or not time_key(entry.get("checked_at"))):
+        return
+    history = item.setdefault("field_history", {}).setdefault(field, [])
+    reading = {k:entry[k] for k in ("source","url","checked_at","value","raw") if k in entry}
+    if reading in history:
+        return
+    group = [e for e in history if e["source"]==source] + [reading]
+    group.sort(key=lambda e:time_key(e["checked_at"]), reverse=True)
+    history[:] = [e for e in history if e["source"]!=source] + group[:3]
+
+
 def remember_value(item, field, value, source, url, stamp, raw=None):
     if value in (None, "", []):
         return False
@@ -144,17 +159,33 @@ def remember_value(item, field, value, source, url, stamp, raw=None):
     if raw and (raw != value or field in SUPPLEMENT):
         entry["raw"] = str(raw)[:500]
     facts = item.setdefault("field_evidence", {}).setdefault(field, [])
-    for index, old in enumerate(facts):
-        if (old["source"], old.get("url")) == (source, url):
-            if field == "gpu" and old.get("raw") != entry.get("raw"):
-                continue
-            if old["value"] != value and (field in (*KEYBOARD, "dedicated_gpu", "gpu")
-                    or time_key(stamp) and time_key(stamp) == time_key(old.get("checked_at"))):
-                continue
-            if time_key(old.get("checked_at")) >= time_key(stamp):
+    # Compare a full platform/URL cohort, not the first observation alone.
+    # Multiple values at the newest time are real evidence of disagreement.
+    peers = [e for e in facts if (e["source"],e.get("url")) == (source,url)]
+    incoming = time_key(stamp)
+    newest = max((time_key(e.get("checked_at")) for e in peers),default="")
+    if incoming < newest:
+        _remember_history(item, field, entry)
+        return False
+    superseded = []
+    for old in peers:
+        when = time_key(old.get("checked_at"))
+        if when == incoming:
+            if old["value"] == value and (field != "gpu" or old.get("raw")==entry.get("raw")):
                 return False
-            facts[index] = entry
-            return True
+            if incoming or field in (*KEYBOARD, "dedicated_gpu", "gpu"):
+                continue
+            return False
+        # Never let an ordinary refresh grant eligibility over a documented
+        # restriction. Only the explicit, verified keyboard recheck may retire it.
+        if field in KEYBOARD and old.get("value") is not True:
+            continue
+        if not when and field in ("gpu","dedicated_gpu") and old.get("value")!=value:
+            continue
+        superseded.append(old)
+    for old in superseded:
+        _remember_history(item, field, old)
+        facts.remove(old)
     facts.append(entry)
     return True
 
@@ -228,7 +259,7 @@ def comparable(key, value):
         if model:
             return model
     text = str(value or "").strip().lower()
-    text = re.sub(r"^(?:nvidia\s+|amd\s+|intel\s+|英特尔|酷睿|geforce\s+|core\s+)+", "", text)
+    text = re.sub(r"^(?:nvidia\s+|amd\s+|intel\s+|英特尔\s*|酷睿\s*|geforce\s+|core\s+)+", "", text)
     text = re.sub(r"^(?:ryzen|锐龙)\s*(?=[3579])", "r", text)
     return re.sub(r"[\s-]", "", text)
 
@@ -349,6 +380,10 @@ def resolve_reports(item):
     item["conflicts"] = conflicts
     item["conflict_kinds"] = kinds
     item["comparison_notes"] = notes
+    # Only in the corroboration check: restored, independently dated ZOL
+    # observations fill gaps, never supersede current evidence or settle a conflict.
+    archive = item.get("archive_evidence") or {}
+    restored = archive.get("readings", {})
     # Two badges do not prove agreement. Require two independent listings
     # that each observed the same four identifying components.
     verified = set(item.get("atomic_source_names", []))
@@ -356,11 +391,18 @@ def resolve_reports(item):
     if flag is True:
         required.append("gpu")
     for key in required:
-        verified &= {e["source"] for e in reports.get(key, [])
-                     if owner(e.get("url")) == e["source"]
+        readings = reports.get(key, [])
+        saved = restored.get(key)
+        if (saved and saved.get("source")=="ZOL" and saved.get("url")==item.get("source_url")
+                and saved.get("checked_at")==archive.get("checked_at")==item.get("fetched_at")
+                and not any(e.get("source")=="ZOL" for e in readings)):
+            readings = [*readings, saved]
+        verified &= {e["source"] for e in readings
+                     if time_key(e.get("checked_at")) and owner(e.get("url")) == e["source"]
                      and item.get("source_urls", {}).get(e["source"]) == e["url"]
                      and (key not in ("memory_gb", "storage_gb") or not ambiguous_capacity(e.get("raw")))
                      and comparable(key, e["value"]) == comparable(key, item.get(key))}
+    item["core_sources"] = sorted(verified)
     item["multi_verified"] = len(verified) > 1 and not conflicts
 
 
@@ -368,7 +410,12 @@ def collect_reports(item, rows):
     """Keep original attribution when the input is itself an already merged row."""
     item["field_evidence"] = {}
     item["offers"] = []
+    item.pop("field_history", None)
+    item.pop("archive_evidence", None)
     for row in rows:
+        for field, entries in row.get("field_history", {}).items():
+            for entry in entries:
+                _remember_history(item, field, entry)
         for offer in row.get("offers", []):
             remember_offer(item, offer["price"], offer.get("url"), offer.get("checked_at"),
                            offer["source"], archive=offer["kind"] == "historical")

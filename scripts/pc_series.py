@@ -108,19 +108,70 @@ def series_cards(soup, url, sha256):
     ]
 
 
+_CATALOG = re.compile(_ROOT + r"(?:([1-9][0-9]{0,4}))?s1\.shtml")
+
+
+def catalogue_series(soup):
+    """Only labelled product-list links can nominate a series for s1 expansion."""
+    for link in soup.select("a.item-title-name[href]"):
+        name = _title(link.get_text(" ",strip=True))
+        url = _href(link)
+        if name.endswith("系列") and len(name)>3 and _SERIES.fullmatch(url) and _content_link(link):
+            yield url, name
+
+
+def series_matches(label, title):
+    def stem(value):
+        return re.sub(r"^(?:联想|lenovo)(?=thinkbook|thinkpad)", "", _key(value).casefold())
+    base = stem(label)
+    return bool(base.endswith("系列") and len(base)>3 and stem(title).startswith(base[:-2]))
+
+
+def valid_catalog(row):
+    """A catalogue card has a discovery page, never a popularity rank."""
+    if not _valid_row(row) or "pc_catalog" in row or "pc_siblings" in row:
+        return False
+    proof = row.get("catalog_proof")
+    if (not isinstance(proof,dict) or not isinstance(proof.get("url"),str)
+            or not isinstance(proof.get("checked_at"),str) or not isinstance(proof.get("sha256"),str)
+            or not _DIGEST.fullmatch(proof["sha256"])):
+        return False
+    page = _CATALOG.fullmatch(proof["url"])
+    if (not page or int(page[1] or "0") % 25 != 0
+            or row.get("price") and (row.get("price_url")!=row.get("spec_url")
+                                     or row.get("price_checked_at")!=row.get("fetched_at"))):
+        return False
+    keys = {"url","title","sha256","checked_at"}
+    if "series_proof" in row:
+        return (set(proof)==keys|{"series_url","series_at"} and isinstance(proof["series_at"],str)
+                and series_matches(proof["title"],row.get("title"))
+                and valid_proof({k:v for k,v in row.items() if k!="catalog_proof"})
+                and row.get("series_url")==row["series_proof"]["url"]==proof["series_url"])
+    return "series_url" not in row and set(proof)==keys and _identity(row,proof)
+
+
 def valid_proof(row):
     """Check a fresh, unranked observation before the separate hardware match."""
+    if not _valid_row(row) or "catalog_proof" in row or "pc_catalog" in row:
+        return False
+    proof = row.get("series_proof")
+    return bool(isinstance(proof,dict) and set(proof)=={"url","title","sha256"}
+                and row.get("series_url", proof["url"]) == proof["url"]
+                and isinstance(proof["url"], str) and _SERIES.fullmatch(proof["url"])
+                and _identity(row,proof))
+
+
+def _valid_row(row):
     if (not isinstance(row, dict) or row.get("source") != "PConline"
             or row.get("atomic_source_names") != ["PConline"] or row.get("gap_target") is not True
             or any(k in row for k in ("source_rank", "source_ranks", "source_urls"))
             or row.get("cache_fallback") or row.get("crawl_warning")
             or row.get("from_cache") or row.get("cached") or row.get("error")):
         return False
-    proof = row.get("series_proof")
-    if (not isinstance(proof, dict) or set(proof) != {"url", "title", "sha256"}
-            or row.get("series_url", proof["url"]) != proof["url"]
-            or not isinstance(proof["url"], str) or not _SERIES.fullmatch(proof["url"])):
-        return False
+    return True
+
+
+def _identity(row, proof):
     for digest in (proof["sha256"], row.get("detail_sha256")):
         if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
             return False

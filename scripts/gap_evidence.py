@@ -11,19 +11,19 @@ from pathlib import Path
 if __package__:
     from .aws_batch import ENCODING, digest, series_members, valid_link
     from .evidence_checks import cpu_claim, cpu_edition_conflict, title_disagreements, title_capacities
-    from .pc_series import valid_proof
+    from .pc_series import valid_proof, valid_catalog
     from .catalog_evidence import exact_variant, gpu_model
     from .catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
     from .crawler_utils import normalize_resolution, parse_capacity_gb
-    from .merge_data import BRAND_ALIASES, build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
+    from .merge_data import BRAND_ALIASES, explicit_model_years, build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
 else:
     from aws_batch import ENCODING, digest, series_members, valid_link
     from evidence_checks import cpu_claim, cpu_edition_conflict, title_disagreements, title_capacities
-    from pc_series import valid_proof
+    from pc_series import valid_proof, valid_catalog
     from catalog_evidence import exact_variant, gpu_model
     from catalog_quality import KEYBOARD, add_observation, source_gpu_state, keyboard_status, time_key
     from crawler_utils import normalize_resolution, parse_capacity_gb
-    from merge_data import BRAND_ALIASES, build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
+    from merge_data import BRAND_ALIASES, explicit_model_years, build_identity_key, canonical_cpu_identity, canonical_model_family, compatible_sku
 
 
 def native_detail(source, row):
@@ -105,7 +105,7 @@ def _qualified_identities(row):
     if not launch:
         return
     year = launch[1]
-    years = re.findall(r"(?<!\d)20[12]\d(?!\d)", title)
+    years = re.findall(r"(?<!\d)20[12]\d(?!\d)", explicit_model_years(title))
     if not years:
         yield dict(row, model_identity=base + " " + year)
     elif years != [year]:
@@ -179,14 +179,60 @@ def _parallel_title(row, item):
                 or re.search(r"选配|可选|或|[/|]", raw["cpu"] + raw["gpu"])):
             return False
     # Only the comparison copy gets the other spelling, after checking both families.
-    projected = dict(row, model_identity=re.split(r"[（(]", item["title"])[0].strip())
-    return same_configuration(projected, item)
+    return same_configuration(row, item, matched_family=re.split(r"[（(]", item["title"])[0].strip())
+
+
+def _year_key(row):
+    """Additional lookup only. Keep the published identity and every non-year token."""
+    title = row.get("title") or ""
+    if not row.get("brand") or row.get("model_identity") or row.get("model") not in (None,title):
+        return None
+    head = re.split(r"[（(]",title)[0].strip()
+    dated = explicit_model_years(head)
+    years = re.findall(r"(?<!\d)20[12]\d(?!\d)",dated)
+    if len(years)!=1 or not re.search(r"[A-Za-z\u4e00-\u9fff]",dated.replace(years[0],"")):
+        return None
+    return ("year",row["brand"],re.sub(r"\s+","",dated).casefold(),years[0])
+
+
+def _dated_match(row, item, year):
+    left,right = [re.split(r"[（(]",r["title"])[0].strip() for r in (row,item)]
+    if left==right or all(explicit_model_years(v)==v for v in (left,right)):
+        return False
+    launch = str((row.get("evidence") or {}).get("pc_year") or "")
+    if (not re.fullmatch(year+r"年(?:\s*[,，]?\s*(?:0?[1-9]|1[0-2])月)?",launch)
+            or not _complete_peer(row,item) or item.get("conflicts")
+            or not cpu_claim(row["title"]) or cpu_claim(row["title"]) != cpu_claim(item["title"])
+            or cpu_claim(row["title"]) != cpu_claim(row["evidence"]["cpu"])):
+        return False
+    # Don't discard an edition or finish hidden in a parenthesized title.
+    tail = lambda v: re.sub(r"\s+","",v.split("(",1)[-1]).casefold()
+    if "(" not in row["title"] or "(" not in item["title"] or tail(row["title"])!=tail(item["title"]):
+        return False
+    return same_configuration(row,item,matched_family=right)
 
 
 def _matching_items(row, by_identity):
     family = by_identity.get(build_identity_key(row), [])
     matches = [i for i in family if same_configuration(row, i)]
     if row.get("source") == "PConline":
+        sub = re.match(r"^(?:联想|Lenovo)\s*(ThinkBook|ThinkPad)(?=\s|\d)",row["title"],re.I)
+        if sub and row.get("brand") in ("联想","ThinkBook","ThinkPad") and not row.get("model_identity"):
+            brand = "ThinkBook" if sub[1].lower()=="thinkbook" else "ThinkPad"
+            name = brand + row["title"][sub.end():]
+            projection = dict(row, brand=brand, model_identity=re.split(r"[（(]",name)[0].strip())
+            for item in by_identity.get(build_identity_key(projection), []):
+                if (item.get("brand")==brand and row["brand"] in ("联想",brand)
+                        and urlsplit(row["source_url"]).path.split("/")[2] in {"lenovo",brand.lower()}
+                        and re.sub(r"\s+","",name).casefold()==re.sub(r"\s+","",item["title"]).casefold()
+                        and _complete_peer(row,item) and same_configuration(row,item,matched_family=projection["model_identity"],
+                            matched_brand=brand) and all(other is not item for other in matches)):
+                    matches.append(item)
+        year_key = _year_key(row)
+        if year_key:
+            for item in by_identity.get(year_key, []):
+                if _dated_match(row,item,year_key[-1]) and all(other is not item for other in matches):
+                    matches.append(item)
         pair = _brand_pair(row)
         if pair:
             for item in by_identity.get(pair[0], []):
@@ -201,14 +247,17 @@ def _matching_items(row, by_identity):
                         or not row.get("resolution")
                         or normalize_resolution(item.get("resolution")) != normalize_resolution(row["resolution"])):
                     continue
-                if same_configuration(qualified, item) and all(other is not item for other in matches):
+                if same_configuration(row,item,matched_family=qualified["model_identity"]) and all(other is not item for other in matches):
                     matches.append(item)
     return family, matches
 
 
 def _series_agrees(row, item):
     """Require two titles, a direct product sheet and complete measurements."""
-    if not valid_proof(row) or row.get("series_url") != row["series_proof"]["url"]:
+    if "catalog_proof" in row:
+        if not valid_catalog(row):
+            return False
+    elif not valid_proof(row) or row.get("series_url") != row["series_proof"]["url"]:
         return False
     if row.get("price") and (row.get("price_url") != row["spec_url"]
                              or row.get("price_checked_at") != row.get("fetched_at")):
@@ -232,8 +281,8 @@ def _series_agrees(row, item):
     return row.get("dedicated_gpu") is False and item.get("dedicated_gpu") is False
 
 
-def same_configuration(row, item):
-    if "series_proof" in row and not _series_agrees(row, item):
+def same_configuration(row, item, *, matched_family=None, matched_brand=None):
+    if ("series_proof" in row or "catalog_proof" in row) and not _series_agrees(row, item):
         return False
     if (item.get("configuration_ambiguous") or row.get("configuration_ambiguous")
             or cpu_edition_conflict(row, item)
@@ -250,6 +299,8 @@ def same_configuration(row, item):
     resolution = normalize_resolution(row.get("resolution"))
     if resolution and item.get("resolution") and resolution != normalize_resolution(item["resolution"]):
         return False
+    if matched_family:
+        row = dict(row, model_identity=matched_family, brand=matched_brand or row.get("brand"))
     if exact_variant(row, item):
         gpu = gpu_model(row.get("gpu"))
         return (row.get("dedicated_gpu") is True and item.get("dedicated_gpu") is True
@@ -447,6 +498,9 @@ def attach_links(payload, batch, *, replay_brand_pairs=False, new_peers_only=Fal
     owners = defaultdict(list)
     for item in items:
         by_identity[build_identity_key(item)].append(item)
+        year_key = _year_key(item)
+        if year_key:
+            by_identity[year_key].append(item)
         pair = _brand_pair(item)
         if pair:
             by_identity[pair[0]].append(item)
@@ -460,7 +514,13 @@ def attach_links(payload, batch, *, replay_brand_pairs=False, new_peers_only=Fal
         if source == "PConline" and batch.get("kind") == "gap":
             variants = series_members(rows)
             report["ranking_rows"] = len(rows)
-            report["series_details"] = len(variants)
+            report["series_details"] = sum("catalog_proof" not in r for r in variants)
+            report["catalog_details"] = len(variants) - report["series_details"]
+            for channel in ("pc_catalog_stats","pc_series_stats"):
+                counts = next((r[channel] for r in rows if isinstance(r.get(channel),dict)),None)
+                if counts is not None:
+                    report[channel] = {k:counts[k] for k in ("pages","seeds","cards","families","series_seen","series_opened","candidates","attempted","verified")
+                                       if type(counts.get(k)) is int and 0<=counts[k]<=10000}
             rows = [*rows, *variants]
         report["rows"] = len(rows)
         report["retried"] = sum(bool(row.get("detail_retry")) for row in rows)
@@ -481,7 +541,7 @@ def attach_links(payload, batch, *, replay_brand_pairs=False, new_peers_only=Fal
                 continue
             linked = owners.get(row["source_url"], [])
             family, matches = _matching_items(row, by_identity)
-            if linked and "series_proof" in row:
+            if linked and ("series_proof" in row or "catalog_proof" in row):
                 report["discarded"]["already_linked"] += 1
                 continue
             if linked and not any(i is owner for i in matches for owner in linked):
@@ -543,7 +603,7 @@ def attach_links(payload, batch, *, replay_brand_pairs=False, new_peers_only=Fal
                 item.setdefault("source_ranks", {})[source] = row["source_rank"]
             item.setdefault("listing_evidence", {})[source] = {
                 k: row[k] for k in ("title", "source_product_id", "source_url", "spec_url", "fetched_at",
-                                   "detail_sha256", "detail_title", "series_proof") if k in row}
+                                   "detail_sha256", "detail_title", "series_proof", "catalog_proof") if k in row}
             if source == "PConline" and row.get("evidence", {}).get("pc_year"):
                 item["listing_evidence"][source]["launch_date"] = row["evidence"]["pc_year"]
             item["atomic_source_names"] = sorted(set(item["atomic_source_names"]) | {source})
@@ -553,7 +613,9 @@ def attach_links(payload, batch, *, replay_brand_pairs=False, new_peers_only=Fal
                 item["keyboard_unverified_sources"] = sorted(
                     set(item.get("keyboard_unverified_sources", [])) | {source})
             report["added"] += 1
-            if "series_proof" in row:
+            if "catalog_proof" in row:
+                report["catalog_added"] = report.get("catalog_added", 0) + 1
+            elif "series_proof" in row:
                 report["series_added"] = report.get("series_added", 0) + 1
             add_observation(item, row, source)
         if time_key(item.get("price_checked_at")) > previous:

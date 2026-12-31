@@ -1,13 +1,13 @@
 """PConline discovery hints. Only freshly fetched ranking rows can enter a batch."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 import json
 import re
 
 from scripts.aws_batch import ASSET, MAX_BYTES, check_batch, gap_slot
 from scripts.crawl_pconline import PAGE_SIZE, title_fields
-from scripts.merge_data import canonical_cpu_identity, canonical_model_family, normalize_brand
+from scripts.merge_data import canonical_cpu_identity, canonical_model_family, normalize_brand, explicit_model_years, BRAND_ALIASES
 from scripts.catalog_quality import gpu_model
 
 
@@ -46,8 +46,22 @@ def past_cards(directory, day):
 
 def family_hint(row):
     """Intentionally broad for scheduling only. Never use to attach a listing."""
-    family = canonical_model_family(row)
     brand = normalize_brand(row.get("brand"), row.get("title", ""))
+    title = explicit_model_years(row.get("title"))
+    sub = re.match(r"^(?:联想|Lenovo)\s*(ThinkBook|ThinkPad)(?=\s|\d)",title,re.I)
+    if sub and brand in ("联想","ThinkBook","ThinkPad"):
+        brand = "ThinkBook" if sub[1].lower()=="thinkbook" else "ThinkPad"
+        title = brand + title[sub.end():]
+    # Some listing feeds omit the opening bracket before CPU/RAM/storage.
+    # This coarse projection is never substituted for the native title.
+    if "/" in title and not re.search(r"[(（]",title):
+        chip = _CHIP.search(title)
+        if chip:
+            title=title[:chip.start()].strip()
+    for alias,canonical in BRAND_ALIASES.items():
+        if canonical == brand and alias.isascii():
+            title = re.sub("^"+re.escape(alias)+r"\s*\("+re.escape(brand)+r"\)",brand,title,flags=re.I)
+    family = canonical_model_family(dict(row,title=title,model=title,brand=brand))
     family = family.removeprefix(brand.casefold())
     family = re.sub(r"20[12]\d(?:款)?|(?:\d{2}(?:\.\d+)?)英寸", "", family)
     return brand.casefold(), family
@@ -66,7 +80,7 @@ def missing_index(targets):
 
 
 def _years(title):
-    family = re.split(r"[（(]", title or "", maxsplit=1)[0]
+    family = re.split(r"[（(]", explicit_model_years(title), maxsplit=1)[0]
     return set(re.findall(r"(?<!\d)20[12]\d(?!\d)", family))
 
 
@@ -105,6 +119,11 @@ def hint_priority(card, focus):
                 and not re.search(r"骁龙|snapdragon", item.get("cpu") or "", re.I)):
             continue
         other = _chip(item.get("cpu")) or _chip(item.get("title"))
+        if (other and re.search(r"(?i)\bR[3579]\s+H\s+\d{3}\b", title) and other[0]!="r"):
+            continue
+        if ("2.5K" in title.upper() and re.search(r"\bFHD\b",item.get("title",""),re.I)
+                and item.get("resolution") in ("1920×1080","1920×1200")):
+            continue
         if chip and other:
             if chip != other:
                 continue
@@ -121,6 +140,27 @@ def hint_priority(card, focus):
             continue
         levels.append(level)
     return min(levels, default=None)
+
+
+def series_priority(label, focus, missing):
+    """Only a scheduling hint. A family name cannot grant a link."""
+    def key(v):
+        text = re.sub(r"[\s·_-]","",explicit_model_years(v).casefold()).removesuffix("系列")
+        return re.sub(r"^联想(?=think(?:pad|book))","",text)
+    prefix = key(label)
+    if len(prefix)<3:
+        return None
+    candidates = []
+    for family,targets in focus.items():
+        for level,item in targets:
+            name = key(re.split(r"[（(]",item["title"])[0])
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix):]
+            if suffix and suffix[0].isdigit() and not re.match(r"20[12]\d",suffix):
+                continue
+            candidates.append((level,-missing[family[0]],int(bool(suffix)),-len(targets)))
+    return min(candidates,default=None)
 
 
 def _rotate(pages, slot, width):
@@ -142,9 +182,15 @@ def series_seeds(selected, cards, focus, slot, *, limit=5):
                 r"https://product\.pconline\.com\.cn/notebook/[a-z0-9_-]+/[1-9][0-9]*\.html", row.get("source_url") or ""):
             continue
         choices.setdefault(key, row)
-    ordered = sorted(choices, key=lambda k: (min(p for p,_ in focus[k]), -len(focus[k])))
+    sizes = Counter(k[0] for k,targets in focus.items() for _ in targets)
+    ordered = sorted(choices, key=lambda k: (min(p for p,_ in focus[k]), -sizes[k[0]], -len(focus[k])))
+    # Keep urgent seeds ahead of rotation, without locking the entire window.
+    urgent = [k for k in ordered if min(p for p,_ in focus[k])<=1]
+    fixed = _rotate(urgent,slot,2)[:2]
+    others = [k for k in ordered if k not in fixed]
+    selected_keys = fixed + _rotate(others,slot,max(1,limit-len(fixed)))
     seeds = [dict(choices[k], gap_target=True, series_probe=True)
-             for k in _rotate(ordered, slot, limit)[:min(limit, len(spare))]]
+             for k in selected_keys[:min(limit,len(spare))]]
     used = {r["source_product_id"] for r in seeds}
     return (targets + seeds + [r for r in spare if r["source_product_id"] not in used])[:len(selected)]
 

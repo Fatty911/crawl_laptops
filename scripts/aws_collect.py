@@ -1,5 +1,6 @@
 """AWS-only, loopback-confined ranking and incremental detail collector."""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import errno
@@ -363,7 +364,7 @@ def target_priorities(peers, *, increment=False):
                    and (brightness is None or brightness >= defaults["brightness_min_nits"]))
         disputed = row.get("gpu_conflict") or row.get("conflicts")
         incomplete = (not recent_quote(row, now) or brightness is None or not row.get("gpu")
-                      or row.get("keyboard_unverified_sources"))
+                      or row.get("keyboard_unverified_sources") or row.get("multi_verified") is False and not single)
         priority = (0 if disputed else 1 if visible and single else 2 if visible and incomplete
                     else 3 if single else 4)
         yield row, priority, bool(disputed or incomplete)
@@ -387,6 +388,7 @@ def choose_ranked(source, cards, peers, *, gap=False):
     index, families, refresh = {}, {}, {}
     pc_gap = gap and source == "PConline"
     pc_missing = pc_focus.missing_index(target_priorities(peers)) if pc_gap else {}
+    missing_counts = Counter(k[0] for k,targets in pc_missing.items() for _ in targets)
     known = {r.get("source_urls", {}).get(source) for r in peers.get("published", ())} - {None}
     seen = {r.get("source_url") for r in peers.get("pc_history", ())} if pc_gap else set()
 
@@ -420,7 +422,7 @@ def choose_ranked(source, cards, peers, *, gap=False):
             url = row.get("source_url")
             hint = None if url in known else pc_focus.hint_priority(row, pc_missing)
             if hint is not None:
-                return (hint, row["source_rank"], row["source_rank"])
+                return (hint, -missing_counts[pc_focus.family_hint(row)[0]], row["source_rank"])
             return (7, int(url in known or url in seen), row["source_rank"])
         probe = {**row, **hints[source](row["title"])}
         cpu = canonical_cpu_identity(probe)
@@ -556,7 +558,7 @@ def collect(source, old, deadline, peers=None, gap_day=None, pacer=None):
                 _pc_gap_transport(session, second_pass=True)
                 focus = pc_focus.missing_index(target_priorities(peers))
                 return collect_siblings(session, details + observed, peers["published"], focus, deadline,
-                                        slot=gap_slot(gap_day) or 0)
+                                        slot=gap_slot(gap_day) or 0, check_live=check_live)
             return details + observed
         records, hits, jd_misses = [], 0, 0
         for key, card in cards.items():

@@ -19,13 +19,13 @@ if __package__:
     from .crawler_utils import clean_catalog_fields, keyboard_states, normalize_resolution
     from .pc_reviewed import detach_disproved_link
     from .evidence_checks import cpu_edition_conflict
-    from .zol_provenance import HISTORY, checkpoint, index_snapshot, repair_observation
+    from .zol_provenance import HISTORY, checkpoint, index_snapshot, repair_observation, restore_core
     from .catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
 else:
     from crawler_utils import clean_catalog_fields, keyboard_states, normalize_resolution
     from pc_reviewed import detach_disproved_link
     from evidence_checks import cpu_edition_conflict
-    from zol_provenance import HISTORY, checkpoint, index_snapshot, repair_observation
+    from zol_provenance import HISTORY, checkpoint, index_snapshot, repair_observation, restore_core
     from catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
 
 SOURCE_ALIASES = {
@@ -404,6 +404,12 @@ def _identity_text(value: Any) -> str:
     return text
 
 
+def explicit_model_years(title):
+    """Expand only explicitly labelled two-digit model years, never sizes or chip numbers."""
+    title = unicodedata.normalize("NFKC",str(title or ""))
+    return re.sub(r"(?<![A-Za-z0-9.])(?:20)?([12]\d)(?:年款|款)", r"20\1", title)
+
+
 def canonical_model_family(record: dict[str, Any]) -> str:
     """Return the source-independent product family used for identity.
 
@@ -717,7 +723,7 @@ def merge_group(records: list[dict[str, Any]]) -> dict[str, Any]:
         "source_urls",
         "source_rank",
         "source_ranks", "fetched_at", "checkpoint", "evidence", "native_recheck", "superseded_gpu_reports",
-        "manufacturer_evidence", "conflict_kinds", "comparison_notes",
+        "manufacturer_evidence", "conflict_kinds", "comparison_notes", "field_history", "archive_evidence", "core_sources",
         "numeric_keypad",
         "keyboard_backlight", "field_evidence", "offers", "conflicts", "official_verified",
         "keyboard_fact_sources", "official_keypad", "dedicated_gpu_state", "keyboard_states",
@@ -968,7 +974,7 @@ def revalidate_payload(payload, *, verified_batch=None, archive_bytes=None):
     archive = index_snapshot(archive_bytes) if archive_bytes is not None else (checkpoint() if payload.get("aws") else {})
     if payload.get("aws") and not archive and any(i.get("checkpoint")==HISTORY for i in payload["items"]):
         raise ValueError("archived catalogue requires the verified ZOL snapshot")
-    registered = {i.get("source_urls", {}).get("ZOL") for i in payload["items"]}
+    registered = Counter(i.get("source_urls", {}).get("ZOL") for i in payload["items"])
     primary = Counter(i.get("source_url") for i in payload["items"])
     for original in payload["items"]:
         row = deepcopy(original)
@@ -987,6 +993,8 @@ def revalidate_payload(payload, *, verified_batch=None, archive_bytes=None):
         row["identity_key"] = build_identity_key(row)
         collect_reports(row, [deepcopy(row)])
         enrich_item(row)
+        if archive and primary[url] == registered[url] == 1:
+            restore_core(row, archive)
         kept.append(row)
     if payload["items"] and not kept:
         raise ValueError("revalidation would empty the published catalogue")

@@ -12,10 +12,14 @@ import subprocess
 
 if __package__:
     from .catalog_quality import KEYBOARD, gpu_model, observe_gpu, owner, remember_value, time_key
-    from .crawler_utils import keyboard_states, normalize_resolution
+    from .crawler_utils import keyboard_states, normalize_resolution, gpu_state, parse_capacity_gb, title_capacities
+    from .catalog_quality import source_gpu_state, resolve_reports
+    from .evidence_checks import cpu_claim, title_disagreements
 else:
     from catalog_quality import KEYBOARD, gpu_model, observe_gpu, owner, remember_value, time_key
-    from crawler_utils import keyboard_states, normalize_resolution
+    from crawler_utils import keyboard_states, normalize_resolution, gpu_state, parse_capacity_gb, title_capacities
+    from catalog_quality import source_gpu_state, resolve_reports
+    from evidence_checks import cpu_claim, title_disagreements
 
 HISTORY = "7ceb6f143046129193aa9af5dc3be6802ba47044"
 HISTORY_SHA = "4cbffa80f39797bcd594c9ce111dda427b608662c11b3320674f59feca8752dc"
@@ -123,6 +127,76 @@ def _unmatched_keyboard(item, original):
             # An unbound assertion can no longer qualify this product.
             item[field] = None
     return []
+
+
+def restore_core(item, index):
+    """Restore missing ZOL readings after admission, from the pinned native row only.
+
+    Some old parsers retained structured capacities but no memory/disk cell
+    text. In that case require *both* explicit units in the independent ZOL
+    listing and label them as title evidence, never as raw spec-table cells.
+    """
+    url = item.get("source_url")
+    row = index.get(url)
+    sources = item.get("atomic_source_names") or []
+    if (not row or not native(row) or not native(item) or "ZOL" not in sources
+            or row.get("source") != "ZOL" or row.get("atomic_source_names") != ["ZOL"]
+            or not item.get("brand") or not isinstance(row.get("brand"), str)
+            or (row["brand"] != item["brand"] and not (
+                row["brand"].startswith(item["brand"]) and (row.get("title") or "").startswith(row["brand"])))
+            or len(set(sources)) < 2 or item.get("source_urls", {}).get("ZOL") != url
+            or item.get("configuration_ambiguous") or item.get("gpu_conflict")
+            or item.get("conflicts") or title_disagreements(row) or title_disagreements(item)
+            or any(not row.get(k) or row[k] != item.get(k) for k in (
+                "source_product_id", "spec_url", "title", "fetched_at", "screen_size", "refresh_rate",
+                "memory_gb", "storage_gb"))
+            or not row.get("resolution") or normalize_resolution(row["resolution"]) != normalize_resolution(item.get("resolution"))):
+        return
+    stamp = time_key(row["fetched_at"])
+    if not stamp or datetime.fromisoformat(stamp) > datetime.now(timezone.utc):
+        return
+    raw = row.get("evidence") or {}
+    cpu = cpu_claim(raw.get("cpu"))
+    if (not cpu or cpu != cpu_claim(row["title"]) or cpu != cpu_claim(item.get("cpu"))
+            or raw["cpu"] == row["title"] or cpu[2] or re.search(r"可选|选配|[/或]",raw["cpu"])
+            or not (cpu_claim(row.get("cpu")) == cpu or str(row.get("cpu")).lower() == cpu[1])):
+        return
+    flag = row.get("dedicated_gpu")
+    if (type(flag) is not bool or item.get("dedicated_gpu") is not flag
+            or not raw.get("gpu") or raw["gpu"] == row["title"]
+            or source_gpu_state(row) != ("yes" if flag else "no")
+            or gpu_state(raw["gpu"]) != ("yes" if flag else "no")):
+        return
+    model = gpu_model(raw["gpu"])
+    if flag and (not model or any(gpu_model(v) != model for v in (row["title"], row.get("gpu"), item.get("gpu")))):
+        return
+    if not flag and gpu_model(row.get("gpu"), integrated=True) != gpu_model(item.get("gpu"), integrated=True):
+        return
+    keys = ("memory_gb", "storage_gb")
+    if title_capacities(row["title"]) != tuple(row[k] for k in keys):
+        return
+    tokens = re.findall(r"(?<![\d.])\d+\s*[GT]B?(?![A-Za-z0-9])",row["title"],re.I)
+    if len(tokens)!=2:
+        return
+    values = {"cpu": (item["cpu"], raw["cpu"]), "dedicated_gpu": (flag,raw["gpu"])}
+    if flag:
+        values["gpu"] = model,raw["gpu"]
+    for field,token in zip(keys,tokens):
+        cell = raw.get(field)
+        if parse_capacity_gb(cell or token) != row[field] or parse_capacity_gb(token) != row[field]:
+            return
+        values[field] = row[field], cell or ("商品标题标注 " + token)
+    # Corroboration only: archive readings never enter the current field,
+    # GPU, conflict or price reducers. Recompute from the pinned snapshot.
+    readings = {}
+    for field,(value,original) in values.items():
+        existing = item.get("field_evidence",{}).get(field,[])
+        if not any(obs.get("source")=="ZOL" for obs in existing):
+            readings[field] = dict(source="ZOL",url=url,checked_at=row["fetched_at"],value=value,raw=original)
+    if readings:
+        item["archive_evidence"] = dict(source="ZOL",sha256=HISTORY_SHA,checked_at=row["fetched_at"],
+                                        readings=readings)
+        resolve_reports(item)
 
 
 def repair_observation(item, index, unclaimed):

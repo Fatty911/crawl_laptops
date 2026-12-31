@@ -180,3 +180,91 @@ def test_gap_worker_follows_only_real_parent_links_through_one_pacer(monkeypatch
     child, = series_members(data)
     assert child["source_product_id"] == "2645800" and "source_rank" not in child
     assert child["memory_gb"] == 32 and data[0]["memory_gb"] == 16
+
+
+def test_catalogue_is_separate_rankless_and_requires_fresh_own_detail(monkeypatch):
+    from datetime import datetime, timezone
+    from scripts import pc_siblings, pc_focus, aws_batch, pc_series
+    from scripts.pc_inspection import verify
+    class Frozen(datetime):
+        @classmethod
+        def now(cls,tz=None):
+            return datetime(2026,12,27,6,4,tzinfo=timezone.utc)
+    monkeypatch.setattr(pc_siblings,"datetime",Frozen)
+    fact=example()
+    title=fact["series_proof"]["title"]
+    url=fact["url"]
+    class SourceWithCatalog(Source):
+        def get(self,link,**kwargs):
+            if not link.endswith("s1.shtml"):
+                return super().get(link,**kwargs)
+            self.requests.append(link)
+            response=requests.Response()
+            response.url=link
+            response.status_code=self.status
+            response._content=(f'<div class="product-list"><li><h3><a href="{url}">{title}</a></h3>'
+                               '<div class="price-now">￥99999</div></li></div>').encode()
+            return response
+
+    first=target()
+    def run(s):
+        cards=ranked()
+        for r in cards:
+            r.pop("series_url")
+            if not r["gap_target"]:
+                r["crawl_warning"]="ranking_only"
+        return pc_siblings.collect(s,cards,[first],pc_focus.missing_index([(first,3,True)]),
+                                   time.monotonic()+500,slot=1,check_live=lambda:2)
+    s=SourceWithCatalog()
+    rows=run(s)
+    assert len(rows)==119 and len(s.requests)==aws_batch.PC_CATALOG_PAGES+1
+    assert len(set(s.requests))==len(s.requests)
+    assert pc_siblings.catalog_pages(1)!=pc_siblings.catalog_pages(2)
+    assert pc_siblings.SERIES_LIMIT==6 and pc_siblings.DETAIL_LIMIT==16
+    child,=series_members(rows)
+    assert pc_series.valid_catalog(child) and child["source_url"]==url
+    assert not child.get("price") and "source_rank" not in child and "series_proof" not in child
+    payload={"items":[deepcopy(first)],"sources":["ZOL"]}
+    report=attach_links(payload,dict(kind="gap",period="20261227",sources={PC:rows}))
+    assert report["by_source"][PC]["catalog_added"]==1
+    assert PC not in payload["items"][0].get("source_ranks",{})
+    assert payload["items"][0]["listing_evidence"][PC]["catalog_proof"]==child["catalog_proof"]
+    assert verify(dict(started=NOW,rows=rows),"20261227",Frozen.now())==rows
+    for edit in ({"source_rank":9},{"detail_title":"other"},{"price":9,"price_url":url},
+                 {"source_product_id":"7"},{"pc_catalog":[]},{"series_proof":{}},
+                 {"catalog_proof":dict(child["catalog_proof"],url=ROOT+"/s10.shtml")},
+                 {"catalog_proof":dict(child["catalog_proof"],checked_at="2026-12-26T05:00:00Z")}):
+        bad=deepcopy(rows)
+        bad[0]["pc_catalog"][0].update(edit)
+        with pytest.raises(ValueError):
+            verify(dict(started=NOW,rows=bad),"20261227",Frozen.now())
+    assert not series_members(run(SourceWithCatalog(changed_title=True)))
+    denied=SourceWithCatalog(status=403)
+    assert not series_members(run(denied)) and len(denied.requests)==1
+    assert not series_members(run(SourceWithCatalog(status=404)))
+
+    class SeriesCatalog(SourceWithCatalog):
+        def get(self,link,**kwargs):
+            response=super().get(link,**kwargs)
+            if link.endswith("s1.shtml"):
+                response._content=(f'<div class="item-title"><a class="item-title-name" href="{SERIES}">'
+                                   '华硕天选6 Pro系列</a></div>').encode()
+            return response
+
+    feed=SeriesCatalog()
+    from_series=run(feed)
+    via,=series_members(from_series)
+    assert feed.requests.count(SERIES)==1 and via["catalog_proof"]["series_url"]==SERIES
+    assert pc_series.valid_catalog(via) and via["series_url"]==SERIES
+    assert verify(dict(started=NOW,rows=from_series),"20261227",Frozen.now())
+    again={"items":[deepcopy(first)],"sources":["ZOL"]}
+    assert attach_links(again,dict(kind="gap",period="20261227",sources={PC:from_series}))["added_links"]=={PC:1}
+    assert not series_members(run(SeriesCatalog(backlink=ROOT+"/series/999.html")))
+    changed=deepcopy(from_series)
+    changed[0]["pc_catalog"][0]["catalog_proof"]["title"]="无关产品系列"
+    with pytest.raises(ValueError):
+        series_members(changed)
+    changed=deepcopy(from_series)
+    changed[0]["pc_catalog"][0]["catalog_proof"]["series_at"]="2026-12-26T00:01:00Z"
+    with pytest.raises(ValueError):
+        verify(dict(started=NOW,rows=changed),"20261227",Frozen.now())
