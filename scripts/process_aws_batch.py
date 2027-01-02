@@ -16,6 +16,7 @@ from scripts.download_verified_release import download_assets, select_release
 from scripts.catalog_evidence import apply_listing_facts
 from scripts.gap_evidence import attach_links
 from scripts.hosted_processor import PUBLIC
+from scripts.hardware_blocklist import active_block_reasons
 from scripts.merge_data import revalidate_payload
 from scripts.zol_provenance import HISTORY, HISTORY_SHA, SNAPSHOT_ENV, checkpoint, index_snapshot
 from scripts.publish_github_release import GitHub
@@ -180,6 +181,17 @@ def apply_pc_supplement(payload, manufacturer, baseline_tag, planned):
     pipeline["pc_supplement"] = stats
 
 
+def _withdrawal_authorized(entry, allowed_blocks):
+    proof = entry.get("native_recheck") or {}
+    keyboard_allowed = (
+        {k + "_not_confirmed" for k in proof.get("fields", [])
+         if k in ("numeric_keypad", "keyboard_backlight")}
+        if proof.get("sha256") == HISTORY_SHA else set()
+    )
+    reasons = set(entry.get("reasons") or [])
+    return bool(reasons) and reasons <= (keyboard_allowed | allowed_blocks)
+
+
 def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag, *, manufacturer=None):
     """Use the verified AWS observation for a reviewed correction without advancing the crawl."""
     payload = json.loads(BASE.read_bytes())
@@ -191,15 +203,12 @@ def reprocess_listings(batch, origin, directory, frontend, prior, baseline_tag, 
     ensure_checkpoint(directory)
     checked, quarantine = revalidate_payload(payload, verified_batch=batch)
     if quarantine:
+        allowed_blocks = active_block_reasons()
         for entry in quarantine:
-            proof = entry.get("native_recheck") or {}
-            allowed = {k+"_not_confirmed" for k in proof.get("fields", [])
-                       if k in ("numeric_keypad", "keyboard_backlight")}
-            if (proof.get("sha256") != HISTORY_SHA or not entry["reasons"]
-                    or not set(entry["reasons"]) <= allowed):
+            if not _withdrawal_authorized(entry, allowed_blocks):
                 raise ValueError("unproven loss of a published configuration")
         (directory / "recheck.json").write_text(json.dumps(quarantine), encoding="utf-8")
-        print("withdrawn keyboard evidence", len(quarantine), flush=True)
+        print("withdrawn baseline configurations", len(quarantine), flush=True)
     replay_brand_pairs(checked, batch)
     apply_pc_supplement(checked, manufacturer, baseline_tag, prior["latestSha256"])
     checked["generated_at"] = datetime.now(timezone.utc).isoformat()

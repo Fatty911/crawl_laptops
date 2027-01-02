@@ -23,6 +23,12 @@
         "desktop_performance"
       ],
       "locked": true
+    },
+    "hardware_blocklist": {
+      "label": "屏蔽通病硬件",
+      "operator": "not_in",
+      "value": "已过滤已知通病处理器 / 显卡",
+      "locked": true
     }
   },
   "defaults": {

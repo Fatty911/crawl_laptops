@@ -14,11 +14,13 @@ from pathlib import Path
 try:
     from scripts.audit_pages_payload import audit_payload
     from scripts.catalog_evidence import apply_listing_facts
+    from scripts.hardware_blocklist import public_hardware_blocklist
     from scripts.zol_provenance import HISTORY, ARCHIVE_PATH, checkpoint
     from scripts.merge_data import revalidate_payload, enrich_item
 except ModuleNotFoundError:
     from audit_pages_payload import audit_payload
     from catalog_evidence import apply_listing_facts
+    from hardware_blocklist import public_hardware_blocklist
     from zol_provenance import HISTORY, ARCHIVE_PATH, checkpoint
     from merge_data import revalidate_payload, enrich_item
 
@@ -88,6 +90,7 @@ def main() -> int:
         encoding="utf-8",
     )
     config = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    config["hardware_blocklist"] = public_hardware_blocklist()
     (docs_data / "filter_conditions.json").write_text(
         json.dumps(config, ensure_ascii=False, separators=(",", ":")) + "\n",
         encoding="utf-8",

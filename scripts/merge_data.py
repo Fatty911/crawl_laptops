@@ -21,12 +21,14 @@ if __package__:
     from .evidence_checks import cpu_edition_conflict
     from .zol_provenance import HISTORY, checkpoint, index_snapshot, repair_observation, restore_core
     from .catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
+    from .hardware_blocklist import blocked_hardware_reasons, load_hardware_blocklist
 else:
     from crawler_utils import clean_catalog_fields, keyboard_states, normalize_resolution
     from pc_reviewed import detach_disproved_link
     from evidence_checks import cpu_edition_conflict
     from zol_provenance import HISTORY, checkpoint, index_snapshot, repair_observation, restore_core
     from catalog_quality import KEYBOARD, coerce_bool as _coerce_bool, collect_reports, enrich_item, gpu_signature, gpu_readings, keyboard_status
+    from hardware_blocklist import blocked_hardware_reasons, load_hardware_blocklist
 
 SOURCE_ALIASES = {
     "zol": "ZOL",
@@ -685,6 +687,7 @@ def meets_publish_requirements(record: dict[str, Any]) -> tuple[bool, list[str]]
             reasons.append("desktop_cpu_product_form_not_confirmed")
     elif voltage not in {"standard_performance", "high_performance"}:
         reasons.append(f"cpu_voltage_not_allowed:{voltage}")
+    reasons.extend(blocked_hardware_reasons(record))
     return not reasons, reasons
 
 
@@ -1034,6 +1037,9 @@ def build_payload(items: list[dict[str, Any]], rejected: list[dict[str, Any]]) -
                     "desktop_performance",
                 ],
                 "desktop_cpu_exception": "portable_product_form_evidence_required",
+                "hardware_blocklist_ids": [
+                    entry["id"] for entry in load_hardware_blocklist().get("entries", [])
+                ],
             },
         },
     }

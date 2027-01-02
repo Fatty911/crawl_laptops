@@ -27,7 +27,25 @@
       <section class="hero">
         <div>
           <h1>全尺寸性能本</h1>
-          <p class="hero-copy">数字小键盘 · 键盘背光 · H 系或已核验的桌面级处理器</p>
+          <p class="hero-copy">数字小键盘 · 键盘背光 · H 系或已核验的桌面级处理器 · <button id="defect-policy-toggle" class="hero-policy-btn" type="button" popovertarget="defect-policy-panel" aria-controls="defect-policy-panel" aria-expanded="false">屏蔽通病说明</button></p>
+          <aside id="defect-policy-panel" class="policy-popover" popover="auto" aria-labelledby="defect-policy-title">
+            <div class="filter-heading">
+              <h2 id="defect-policy-title">屏蔽通病说明</h2>
+              <button type="button" popovertarget="defect-policy-panel" popovertargetaction="hide" aria-label="关闭屏蔽通病说明">×</button>
+            </div>
+            <div class="policy-body">
+              <p class="policy-lead">数据处理阶段会自动过滤以下列入屏蔽清单的处理器 / 显卡（含同架构马甲），相关机型不会进入网站展示。</p>
+              <div id="defect-policy-list">
+                <article class="policy-entry">
+                  <h3>AMD 锐龙 6000H / 7035H / 100 系列（6800H 及马甲）<span class="policy-tag">CPU</span></h3>
+                  <p class="policy-arch">架构：Rembrandt / Rembrandt-R (Zen 3+ 6nm)</p>
+                  <p class="policy-models">涉及型号：6600H、6600HS、6650H、6650HS、6800H、6800HS、6850H、6850HS、6900HX、6900HS、6950H、6950HS、6980HX、6980HS、7235H、7235HS、7435H、7435HS、7535H、7535HS、7735H、7735HS、Ryzen 7 170、Ryzen 5 150</p>
+                  <p class="policy-reason">原因：维修社区高发 CPU 本体缩肛、核显掉驱动及供电短路换 U 案例（同为 6nm Rembrandt / Rembrandt-R 硅片；注：AMD 官方未正式定性为设计通病，本站基于维修风险主动过滤）</p>
+                </article>
+              </div>
+              <p class="policy-foot">后续如确认其他型号或架构的 CPU / 显卡存在通病，将持续补充至屏蔽清单。</p>
+            </div>
+          </aside>
         </div>
         <div class="hero-stats" aria-label="数据概览">
           <div><strong id="total-count">—</strong><span>已发布配置</span></div>
@@ -179,7 +197,7 @@
           <div id="empty-state" class="empty-state" hidden>
             <span>没有命中</span>
             <h3>试着放宽可选筛选条件</h3>
-            <p>三个发布准入条件会始终保持生效。</p>
+            <p>发布准入与通病硬件屏蔽条件会始终保持生效。</p>
           </div>
         </div>
       </section>

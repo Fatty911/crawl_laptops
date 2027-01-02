@@ -657,6 +657,32 @@
     }).join("");
   }
 
+  function hardwareBlocklistHtml(blocklist) {
+    const entries = Array.isArray(blocklist?.entries) ? blocklist.entries : [];
+    if (!entries.length) {
+      return '<p class="policy-empty">当前暂无启用的通病硬件屏蔽项。</p>';
+    }
+    const componentLabels = { cpu: "CPU", gpu: "显卡" };
+    return entries.map((entry) => {
+      const tag = componentLabels[entry.component] || String(entry.component || "").toUpperCase();
+      const arch = entry.architecture ? `<p class="policy-arch">架构：${escapeHtml(entry.architecture)}</p>` : "";
+      const models = Array.isArray(entry.models) && entry.models.length
+        ? `<p class="policy-models">涉及型号：${escapeHtml(entry.models.join("、"))}</p>`
+        : "";
+      const reason = entry.reason ? `<p class="policy-reason">原因：${escapeHtml(entry.reason)}</p>` : "";
+      return `<article class="policy-entry">
+        <h3>${escapeHtml(entry.label || entry.id)}${tag ? `<span class="policy-tag">${escapeHtml(tag)}</span>` : ""}</h3>
+        ${arch}${models}${reason}
+      </article>`;
+    }).join("");
+  }
+
+  function renderHardwareBlocklist() {
+    const list = $("#defect-policy-list");
+    if (!list || !state.config?.hardware_blocklist) return;
+    list.innerHTML = hardwareBlocklistHtml(state.config.hardware_blocklist);
+  }
+
   function onFilterChange(event) {
     const next = { search: $("#search").value };
     let invalid = null;
@@ -1596,6 +1622,13 @@
     $("#reset-filters").addEventListener("click", () => resetFilters(true));
     document.querySelectorAll("[data-view]").forEach((button) =>
       button.addEventListener("click", () => setView(button.dataset.view)));
+    const policyPanel = $("#defect-policy-panel");
+    const policyToggle = $("#defect-policy-toggle");
+    if (policyPanel && policyToggle) {
+      policyPanel.addEventListener("toggle", (event) => {
+        policyToggle.setAttribute("aria-expanded", String(event.newState === "open"));
+      });
+    }
   }
 
   async function readRelease(fetcher = fetch, subtle = globalThis.crypto?.subtle) {
@@ -1660,6 +1693,7 @@
         ["前端格式变化时间", payload.frontendUpdatedAt],
       ].map(([label, value]) => `<span>${label} <strong>${stamp(value)}</strong></span>`).join("");
       renderForcedFilters();
+      renderHardwareBlocklist();
       bindControls();
       renderSortRules();
       $("#status").hidden = true;

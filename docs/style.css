@@ -102,6 +102,68 @@ main { padding: 0 var(--gutter) 72px; }
 }
 h1 { margin:0; font-size: 21px; font-weight: 750; letter-spacing: .02em; }
 .hero-copy { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.hero-policy-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--green);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+}
+.hero-policy-btn:hover { text-decoration-style: solid; }
+.hero-policy-btn:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; border-radius: 3px; }
+.policy-popover {
+  position: fixed;
+  margin: auto;
+  inset: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  width: min(560px, 100vw - 24px);
+  height: fit-content;
+  max-height: min(82dvh, 640px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--ink);
+  background: var(--panel);
+  box-shadow: 0 18px 44px rgba(18, 32, 25, .22);
+}
+.policy-popover::backdrop { background: rgba(18, 32, 25, .36); }
+.policy-body { padding: 14px 16px 16px; font-size: 13px; line-height: 1.65; }
+.policy-lead { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+.policy-entry {
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f8f9f2;
+}
+.policy-entry + .policy-entry { margin-top: 10px; }
+.policy-entry h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 6px;
+  font-size: 14px;
+  color: var(--ink);
+}
+.policy-tag {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #fbe8e1;
+  color: #9b3716;
+  font-size: 11px;
+  font-weight: 700;
+}
+.policy-arch, .policy-models, .policy-reason { margin: 4px 0 0; font-size: 12px; }
+.policy-arch { color: var(--green); font-weight: 600; }
+.policy-models { color: var(--ink); word-break: break-word; }
+.policy-reason { color: var(--muted); }
+.policy-empty { margin: 0; color: var(--muted); font-size: 12px; }
+.policy-foot { margin: 12px 0 0; color: var(--muted); font-size: 12px; }
 .hero-stats { display: flex; flex-wrap:wrap; row-gap:6px; }
 .hero-stats div { display: flex; gap: 6px; align-items: baseline; padding: 0 10px; white-space: nowrap; }
 .hero-stats div + div { border-left: 1px solid var(--line); }
